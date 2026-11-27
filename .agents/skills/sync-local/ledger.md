@@ -2,7 +2,7 @@
 
 Base: `v0.7.16` (`abf472d5`). Upstream #1444 (`7129ab29`) comes right after it.
 
-Reviewed up to: `35e88e93` (upstream main, 2026-11-11)
+Reviewed up to: `53f70b39` (upstream main, 2026-11-20)
 
 | Upstream | Subject | Decision | Local commit / reason |
 |---|---|---|---|
@@ -34,6 +34,18 @@ Reviewed up to: `35e88e93` (upstream main, 2026-11-11)
 | `ea46fc61` | fix(claude): ask for user:inference so Use can spend a reset (#1652) | skip | sign-in scopes |
 | `cbb3bf74` | fix(claude): retry a reset-grants read that fails before the first answer (#1664) | skip | read scheduling in the rewrite; the request is unchanged |
 | `647ff126` | fix(claude): read reset grants with usage and keep their kinds in the cache (#1666) | skip | read scheduling in the rewrite; the request is unchanged |
+| `905c31da` | fix(dashboard): read months as mo, roll into years, and drop zero tails | skip | dashboard UI |
+| `e8cf8b5b` | fix(cliproxyapi): trust a hub listing, retry it, and re-list when a login is gone (#1680) | skip | CLIProxy hub |
+| `c6c14f78` | fix(devin): sign in the way the Devin CLI does, with a loopback callback (#1685) | skip | other provider; sign-in flow |
+| `e1ffa571` | Add /hub/ to the OpenUsage User-Agent for Antigravity (#1676) | skip | other provider |
+| `509c6282` | fix(ollama): accept free-plan accounts with no included allowance (#1689) | skip | other provider |
+| `c0d0a484` | chore(deps): bump posthog-ios from 3.93.4 to 3.94.3 (#1688) | skip | dependency bump |
+| `8d01aaa3` | fix(release): give a promoted beta its own build and guard the appcast channel (#1694) | skip | release |
+| `1bfd3175` | fix(cursor): read unified accounts the way Cursor's dashboard does (#1693) | skip | other provider |
+| `4152e020` | fix(release): make build_number.sh run on macOS awk (#1697) | skip | release, CI |
+| `e288b3da` | fix(settings): stop the Launch at Login check on every popover redraw (#1724) | skip | settings; `local` has the same init-time check, port on request |
+| `21d935f8` | fix(panel): resize once with screen slides and account pages (#1725) | skip | panel UI |
+| `53f70b39` | fix(devin): send cli_pkce_marker on sign-in (#1723) | skip | other provider; sign-in flow |
 
 ## Local-only fixes
 
