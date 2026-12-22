@@ -8,6 +8,7 @@ enum LocalLimitsAPI {
 
     static func encode(providerIDs: [String], state: LocalUsageAPI.State) -> Data {
         var providers: [String: WireProvider] = [:]
+        let recordsByCard = Dictionary(grouping: state.history, by: \.cardID)
         for providerID in providerIDs {
             guard let snapshot = state.snapshots[providerID] else { continue }
             let descriptors = state.limitDescriptors[providerID] ?? []
@@ -15,7 +16,8 @@ enum LocalLimitsAPI {
                 snapshot: snapshot,
                 descriptors: descriptors,
                 generatedAt: state.generatedAt,
-                paceInput: state.paceInputs.map { $0[providerID] }
+                paceInput: state.paceInputs.map { $0[providerID] },
+                history: recordsByCard[providerID] ?? []
             )
         }
         let errors = providerIDs.compactMap { providerID in
@@ -62,7 +64,7 @@ enum LocalLimitsAPI {
 
         init(
             snapshot: ProviderSnapshot, descriptors: [WidgetDescriptor], generatedAt: Date,
-            paceInput: PacePlanner.Input??
+            paceInput: PacePlanner.Input??, history: [UsageHistoryRecord]
         ) {
             displayName = snapshot.displayName
             plan = snapshot.plan
@@ -78,7 +80,9 @@ enum LocalLimitsAPI {
                     if var value = WireResource(resource: resource, line: line) {
                         if let paceInput, resource.kind == .consumption {
                             value.pace = WirePace(
-                                resource: resource.key, line: line, input: paceInput, at: generatedAt
+                                resource: resource.key, line: line, input: paceInput,
+                                readings: PaceHistoryWindows(resource: resource.key, records: history).readings,
+                                at: generatedAt
                             )
                         }
                         resources[resource.key] = value
@@ -93,18 +97,32 @@ enum LocalLimitsAPI {
         let value: Double
         let plain: Double
         let planned: PacePlanner.PlannedReset?
+        let projected: PaceProjection?
 
-        init?(resource: String, line: MetricLine, input: PacePlanner.Input?, at now: Date) {
+        init?(
+            resource: String, line: MetricLine, input: PacePlanner.Input?,
+            readings: [UsageHistoryRecord.Point], at now: Date
+        ) {
             guard let window = PacePlanner.Window(line: line),
+                  case .progress(_, let used, let limit, _, _, _, _) = line, limit > 0,
                   let plan = input?.plan(for: resource, window: window, at: now)
                     ?? PacePlanner.LimitPlan(plainWindow: window, at: now) else { return nil }
             value = Self.rounded(plan.pace)
             plain = Self.rounded(plan.plain)
             planned = plan.plannedReset
+            projected = PaceProjection(
+                readings: readings, used: max(0, used) / limit * 100, window: window, plan: plan, now: now
+            )
         }
 
         private enum CodingKeys: String, CodingKey {
-            case value, plain, targetAt, resetID = "resetId"
+            case value, plain, targetAt, resetID = "resetId", projected
+        }
+
+        private struct WireProjection: Encodable {
+            let value: Double
+            let at: String
+            let ratePerDay: Double
         }
 
         func encode(to encoder: Encoder) throws {
@@ -113,6 +131,12 @@ enum LocalLimitsAPI {
             try container.encode(plain, forKey: .plain)
             try container.encode(planned.map { OpenUsageISO8601.string(from: $0.target) }, forKey: .targetAt)
             try container.encode(planned?.itemID, forKey: .resetID)
+            try container.encode(projected.map {
+                WireProjection(
+                    value: Self.rounded($0.end.value), at: OpenUsageISO8601.string(from: $0.end.time),
+                    ratePerDay: Self.rounded($0.ratePerDay)
+                )
+            }, forKey: .projected)
         }
 
         private static func rounded(_ percent: Double) -> Double { (percent * 10).rounded() / 10 }

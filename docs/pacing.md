@@ -41,8 +41,22 @@ Each window plans at most one reset. A window where you already used a Claude re
 
 OpenUsage never uses a reset for you. The target is a plan, not a deadline.
 
+## Projection
+
+The projection says where your usage ends up if you keep the rate of the last 24 hours.
+It ends at the target of the planned reset, or at the window's reset when nothing is planned or the target has passed.
+What stays below 100% there is quota you leave unused.
+If you reach 100% first, the projection ends there and says when.
+
+- Only readings since the last reset count: readings of this window, and since your usage last fell.
+  In a window younger than a day, the rate covers the time since its first reading.
+- With less than 6 hours of readings, OpenUsage shows no projection, because a few readings give a wild rate.
+
+The projection on the dashboard row (`~35% left at reset`) is a different one.
+
 ## Where you see it
 
 - [Dashboard](dashboard.md): the bar's color, its tick, the projection `at target`, and the graph behind the pace text.
-- [Notifications](settings.md): the pace alerts follow the same projection. The **Use Your Reset** alert tells you when to use a planned reset.
-- [Local HTTP API](local-http-api.md): `pace` on each limit, and the whole line in `/v1/history`.
+  The graph draws the [projection](#projection) as a dotted line.
+- [Notifications](settings.md): the pace alerts follow the dashboard row's projection. The **Use Your Reset** alert tells you when to use a planned reset.
+- [Local HTTP API](local-http-api.md): `pace` and `pace.projected` on each limit, and the whole line in `/v1/history`.

@@ -268,6 +268,64 @@ final class PaceHistoryGraphTests: XCTestCase {
         XCTAssertEqual(graph.windowStarts, [])
     }
 
+    // MARK: - Projection
+
+    func testTheProjectionRunsFromNowToTheWindowReset() throws {
+        let graph = try claudeGraph(used: 12, records: [
+            reading("2026-12-22T04:00:00Z", used: 0), reading("2026-12-22T16:00:00Z", used: 6)
+        ])
+        let projection = try XCTUnwrap(graph.projection)
+
+        XCTAssertEqual(projection.ratePerDay, 12, accuracy: 0.001)
+        XCTAssertEqual(projection.end.time, utc("2026-12-29T04:00:00Z"))
+        XCTAssertEqual(projection.end.value, 84, accuracy: 0.001)
+    }
+
+    func testTheProjectionEndsAtThePlannedReset() throws {
+        let graph = try claudeGraph(used: 12, resets: [Fixture.weekly("2026-12-25T07:59:00Z")], records: [
+            reading("2026-12-22T04:00:00Z", used: 0)
+        ])
+
+        XCTAssertEqual(graph.projection?.end.time, graph.bankedResets.first { $0.use == .planned }?.time)
+    }
+
+    func testTheProjectionCountsOnlyItsOwnLimit() throws {
+        let graph = try claudeGraph(used: 12, records: [reading("2026-12-22T04:00:00Z", used: 0, resource: "fable")])
+
+        XCTAssertNil(graph.projection)
+    }
+
+    func testTheProjectionCountsOnlyReadingsOfThisWindow() throws {
+        let graph = try claudeGraph(used: 12, records: [
+            reading("2026-12-22T04:00:00Z", used: 0, resetsAt: "2026-12-22T04:00:00Z"),
+            reading("2026-12-22T16:00:00Z", used: 6, resetsAt: nil)
+        ])
+
+        XCTAssertEqual(graph.projection?.ratePerDay ?? 0, 12, accuracy: 0.001)
+        XCTAssertNil(try claudeGraph(used: 12, records: [
+            reading("2026-12-22T04:00:00Z", used: 0, resetsAt: "2026-12-22T04:00:00Z")
+        ]).projection)
+    }
+
+    func testTheProjectionLabels() {
+        let target = utc("2026-12-29T04:00:00Z")
+        let left = PaceProjection(
+            readings: [.init(time: utc("2026-12-22T04:00:00Z"), value: 0)],
+            used: .init(time: utc(now), value: 9), windowStart: utc("2026-12-22T04:00:00Z"), target: target
+        )
+        let full = PaceProjection(
+            readings: [.init(time: utc("2026-12-22T04:00:00Z"), value: 0)],
+            used: .init(time: utc(now), value: 60), windowStart: utc("2026-12-22T04:00:00Z"), target: target
+        )
+
+        XCTAssertEqual(left.map(PaceHistoryGraph.label), "63%")
+        XCTAssertEqual(full.map(PaceHistoryGraph.label), "100% \(endLabel(utc("2026-12-23T20:00:00Z")))")
+    }
+
+    private func endLabel(_ time: Date) -> String {
+        "\(time.formatted(.dateTime.weekday(.abbreviated))) \(TimeFormatSetting.current.shortTime(time))"
+    }
+
     // MARK: - Text
 
     func testTheSummaryIsUsedAndPace() throws {

@@ -88,7 +88,7 @@ Methods other than `GET`/`OPTIONS` return **405**; unknown routes return **404**
           "utilization": 0.42,
           "resetsAt": "2026-07-13T06:00:00.000Z",
           "windowSeconds": 18000,
-          "pace": { "value": 13.3, "plain": 13.3, "targetAt": null, "resetId": null }
+          "pace": { "value": 13.3, "plain": 13.3, "targetAt": null, "resetId": null, "projected": null }
         },
         "weekly": {
           "kind": "consumption",
@@ -103,7 +103,8 @@ Methods other than `GET`/`OPTIONS` return **405**; unknown routes return **404**
             "value": 60,
             "plain": 42.9,
             "targetAt": "2026-07-15T01:40:00.000Z",
-            "resetId": "credit-1"
+            "resetId": "credit-1",
+            "projected": { "value": 48.8, "at": "2026-07-15T01:40:00.000Z", "ratePerDay": 14.4 }
           }
         },
         "credits": {
@@ -148,6 +149,11 @@ app has read its history. Compare it with `used` as a percentage of `limit`:
 - `value`: the [pace line](pacing.md) now, in percent. `plain`: the same without planned resets.
 - `targetAt`: when to use the reset planned for this window. It can be in the past, if you didn't use the
   reset yet. `resetId`: that reset's `id` in `rateLimitResets.items`. Both are `null` when no reset is planned.
+- `projected`: where `used` ends up if the [rate of the last 24 hours](pacing.md#projection) carries on.
+  `value` is in percent, at the time `at`: the target of the planned reset if it is still ahead, else the
+  window's reset. A `value` of 100 with an earlier `at` means you reach the limit at `at`.
+  `ratePerDay` is the rate, in percent of the limit a day. `null` with less than 6 hours of history since
+  the last reset.
 
 `items` lists each reset you hold: its `id`, `expiresAt` and `type` (`weekly`, `fable`, `codexCredit`, or
 `unknown` when OpenUsage doesn't know what it clears). It is absent when there are none, or when the provider

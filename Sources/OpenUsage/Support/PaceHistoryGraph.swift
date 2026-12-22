@@ -16,8 +16,7 @@ struct PaceHistoryGraph: Equatable {
         var label: String {
             switch use {
             case .used: "used"
-            case .planned:
-                "use by \(time.formatted(.dateTime.weekday(.abbreviated))) \(TimeFormatSetting.current.shortTime(time))"
+            case .planned: "use by \(PaceHistoryGraph.dayAndTime(time))"
             }
         }
     }
@@ -37,6 +36,8 @@ struct PaceHistoryGraph: Equatable {
     /// The starts of the windows whose planned reset gives the whole quota a second time.
     let doubleQuotas: [Date]
     let ticks: [Date]
+    /// Where usage ends up at the pace line's target if the rate of the last day carries on.
+    let projection: PaceProjection?
 
     init(
         resource: String?, used: Double, window: PacePlanner.Window, plan: PacePlanner.LimitPlan,
@@ -72,6 +73,16 @@ struct PaceHistoryGraph: Equatable {
             bankedResets.contains { $0.use == .planned && window.restartsFromFull(at: $0.time) }
         }.map(\.window.start)
         ticks = Self.ticks(in: span, calendar: calendar)
+        projection = PaceProjection(readings: history.readings, used: used, window: window, plan: plan, now: now)
+    }
+
+    static func label(_ projection: PaceProjection) -> String {
+        let value = "\(Int(projection.end.value.rounded()))%"
+        return projection.reachesLimit ? "\(value) \(dayAndTime(projection.end.time))" : value
+    }
+
+    private static func dayAndTime(_ time: Date) -> String {
+        "\(time.formatted(.dateTime.weekday(.abbreviated))) \(TimeFormatSetting.current.shortTime(time))"
     }
 
     /// A missed reset can be planned again for the next window. Only that target still matters then.

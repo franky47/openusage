@@ -36,6 +36,23 @@ final class LocalPaceAPITests: XCTestCase {
         XCTAssertTrue(pace["resetId"] is NSNull)
     }
 
+    func testThePaceCarriesTheProjectionAtTheRateOfTheLastDay() throws {
+        let pace = try XCTUnwrap(try resource("weekly", in: state())["pace"] as? [String: Any])
+        let projected = try XCTUnwrap(pace["projected"] as? [String: Any])
+
+        XCTAssertEqual(projected["value"] as? Double, 52.9)
+        XCTAssertEqual(projected["at"] as? String, "2026-12-25T07:29:00.000Z")
+        XCTAssertEqual(projected["ratePerDay"] as? Double, 20)
+    }
+
+    func testTheProjectionIsNullWithoutEnoughHistory() throws {
+        var state = state()
+        state.history = []
+        let pace = try XCTUnwrap(try resource("weekly", in: state)["pace"] as? [String: Any])
+
+        XCTAssertTrue(pace["projected"] is NSNull)
+    }
+
     func testNoPaceAfterTheWindowEndsOrWithoutHistory() throws {
         var ended = state()
         ended.generatedAt = utc("2026-12-29T04:00:00Z")

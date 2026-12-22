@@ -39,6 +39,7 @@ private struct PaceHistoryChart: View {
 
     private static let insets = EdgeInsets(top: 16, leading: 32, bottom: 18, trailing: 4)
     private static let labelGap: CGFloat = 3
+    private static let unusedWidth: CGFloat = 6
 
     var body: some View {
         Canvas { context, size in
@@ -50,6 +51,7 @@ private struct PaceHistoryChart: View {
             drawBackground(in: context, plot: plot)
             drawLines(in: context, plot: plot)
             drawVerticals(in: context, plot: plot)
+            drawProjection(in: context, plot: plot)
             drawLabels(in: context, plot: plot)
         }
     }
@@ -102,6 +104,33 @@ private struct PaceHistoryChart: View {
                 style: .init(lineWidth: 1.5, dash: [3, 3])
             )
         }
+    }
+
+    private func drawProjection(in context: GraphicsContext, plot: CGRect) {
+        guard let projection = graph.projection else { return }
+        let start = CGPoint(x: x(projection.start.time, in: plot), y: y(projection.start.value, in: plot))
+        let end = CGPoint(x: x(projection.end.time, in: plot), y: y(projection.end.value, in: plot))
+        if !projection.reachesLimit, projection.unused > 0 {
+            context.fill(
+                Path(CGRect(x: end.x - Self.unusedWidth, y: plot.minY, width: Self.unusedWidth, height: end.y - plot.minY)),
+                with: .style(Theme.meterFill(.normal).opacity(0.25))
+            )
+        }
+        context.stroke(
+            Path { $0.move(to: start); $0.addLine(to: end) }, with: .style(Theme.meterFill(.normal)),
+            style: .init(lineWidth: 2, lineCap: .round, dash: [0, 4])
+        )
+        let label = context.resolve(label(PaceHistoryGraph.label(projection), style: Theme.meterFill(.normal)))
+        let size = label.measure(in: CGSize(width: CGFloat.infinity, height: .infinity))
+        let fitsRight = end.x + Self.labelGap + size.width <= plot.maxX
+        context.draw(
+            label,
+            at: .init(
+                x: fitsRight ? end.x + Self.labelGap : end.x - Self.labelGap,
+                y: min(max(end.y, plot.minY + size.height / 2), plot.maxY - size.height / 2)
+            ),
+            anchor: fitsRight ? .leading : .trailing
+        )
     }
 
     private func drawLabels(in context: GraphicsContext, plot: CGRect) {
