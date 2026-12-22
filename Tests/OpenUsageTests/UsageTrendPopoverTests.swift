@@ -34,6 +34,26 @@ final class UsageTrendPopoverTests: XCTestCase {
         XCTAssertEqual(controller.popover.contentSize, originalSize)
     }
 
+    func testPopoverContentIsBuiltOnlyWhilePresented() {
+        var isPresented = false
+        var builds = 0
+        let controller = ReducedMotionPopoverController(isPresented: Binding(
+            get: { isPresented },
+            set: { isPresented = $0 }
+        ))
+        func content() -> AnyView {
+            builds += 1
+            return AnyView(Text("Detail").frame(width: 100, height: 50))
+        }
+
+        controller.update(content: content(), reduceAnimations: true, anchor: NSView())
+        XCTAssertEqual(builds, 0)
+
+        isPresented = true
+        controller.update(content: content(), reduceAnimations: true, anchor: NSView())
+        XCTAssertEqual(builds, 1)
+    }
+
     func testDismissAllClosesPresentedPopoverImmediately() {
         var isPresented = true
         let controller = ReducedMotionPopoverController(isPresented: Binding(

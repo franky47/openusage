@@ -109,12 +109,13 @@ final class ReducedMotionPopoverController: NSObject, NSPopoverDelegate {
         Self.live.add(self)
     }
 
-    func update(content: AnyView, reduceAnimations: Bool, anchor: NSView) {
-        host.rootView = AnyView(content.animationReduction(reduceAnimations))
+    /// Builds the content only while the popover is presented.
+    func update(content: @autoclosure () -> AnyView, reduceAnimations: Bool, anchor: NSView) {
         guard isPresented.wrappedValue else {
             synchronize(with: anchor)
             return
         }
+        host.rootView = AnyView(content().animationReduction(reduceAnimations))
         host.view.layoutSubtreeIfNeeded()
         let size = host.view.fittingSize
         if size.width > 0, size.height > 0 {
