@@ -265,8 +265,8 @@ struct SettingsScreen: View {
 
     // MARK: - Notifications
 
-    /// Quota pace notifications: three per-trigger toggles (no master switch — turn all three off to
-    /// silence), each with an (i) tooltip. A warning glyph on the section header and an action row under
+    /// Quota notifications: one toggle per trigger (no master switch — turn them all off to silence). The
+    /// pace triggers have an (i) tooltip. A warning glyph on the section header and an action row under
     /// the toggles appear when macOS permission isn't authorized and at least one trigger is on. Defaults
     /// are all off; the app requests authorization the first time a trigger is turned on.
     private var notificationsSection: some View {
@@ -291,6 +291,7 @@ struct SettingsScreen: View {
                 notifToggleRow(.underTenPercent, isOn: $notifications.underTenPercent)
                 notifToggleRow(.healthyToClose, isOn: $notifications.healthyToClose)
                 notifToggleRow(.closeToRunningOut, isOn: $notifications.closeToRunningOut)
+                notifToggleRow(ResetAlert.title, isOn: $notifications.useYourReset)
                 if needsAttention {
                     notificationsActionRow
                 }
@@ -308,14 +309,20 @@ struct SettingsScreen: View {
         }
     }
 
-    /// One trigger row: the setting label, an (i) info icon with a one-sentence tooltip, and the toggle.
     private func notifToggleRow(_ milestone: PaceMilestone, isOn: Binding<Bool>) -> some View {
+        notifToggleRow(milestone.settingLabel, tooltip: milestone.tooltip, isOn: isOn)
+    }
+
+    /// One trigger row: the setting label, the toggle, and an (i) info icon when there is a tooltip.
+    private func notifToggleRow(_ label: String, tooltip: String? = nil, isOn: Binding<Bool>) -> some View {
         HStack(spacing: 6) {
-            Text(milestone.settingLabel)
-            Image(systemName: "info.circle")
-                .imageScale(.small)
-                .foregroundStyle(.secondary)
-                .hoverTooltip(milestone.tooltip)
+            Text(label)
+            if let tooltip {
+                Image(systemName: "info.circle")
+                    .imageScale(.small)
+                    .foregroundStyle(.secondary)
+                    .hoverTooltip(tooltip)
+            }
             Spacer(minLength: 8)
             Toggle("", isOn: isOn)
                 .settingsSwitchStyle()

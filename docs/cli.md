@@ -4,6 +4,7 @@ OpenUsage ships a one-shot `openusage` command for agents and scripts. It prints
 [`/v1/limits`](local-http-api.md#get-v1limits) JSON and exits; it never launches or leaves the menu-bar
 app running. The output contains stable scalar limits and balances, not UI rows, colors, subtitles,
 charts, or spend-history tiles.
+It also leaves out `pace`, because only the running app plans for the resets you hold.
 
 ```sh
 openusage                 # every enabled provider, refreshing stale cache entries

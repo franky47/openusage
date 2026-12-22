@@ -27,6 +27,9 @@ enum Pace {
         max(60, periodDuration * 0.01)
     }
 
+    /// Below this share used, a whole-percent meter is too coarse to call a run-out.
+    static let minimumTrustedShare = 0.05
+
     /// Full pace evaluation, or `nil` when there's no signal (window not started yet, already reset,
     /// too early in the window for a stable projection, or nothing spent yet). Mirrors
     /// `calculatePaceStatus`, minus its zero-usage "ahead": zero usage carries no burn rate to

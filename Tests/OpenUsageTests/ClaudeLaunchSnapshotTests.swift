@@ -134,6 +134,7 @@ final class ClaudeLaunchSnapshotTests: XCTestCase {
 
         XCTAssertNil(progressUsed(snapshot.lines, "Session"))
         XCTAssertEqual(progressUsed(snapshot.lines, "Weekly"), 60)
+        XCTAssertTrue(snapshot.limitsAreHeld)
         XCTAssertEqual(snapshot.warning?.hasPrefix("Updates blocked by Anthropic"), true)
     }
 
@@ -213,7 +214,9 @@ final class ClaudeLaunchSnapshotTests: XCTestCase {
                 .values(
                     label: "Rate Limit Resets",
                     values: [MetricValue(number: Double(resetGrants), kind: .count, label: "available")],
-                    expiriesAt: resetExpiries
+                    resets: resetExpiries.enumerated().map {
+                        RateLimitReset(id: "g#\($0 + 1)", expiresAt: $1, type: .weekly)
+                    }
                 ),
                 .values(label: "Today", values: [MetricValue(number: 3, kind: .dollars)]),
                 ClaudeUsageMapper.rateLimitedNote(retryAfterSeconds: 600)
@@ -263,9 +266,9 @@ final class ClaudeLaunchSnapshotTests: XCTestCase {
     }
 
     private func resetsRow(_ lines: [MetricLine]) -> (count: Double?, expiriesAt: [Date])? {
-        guard case .values(_, let values, _, let expiriesAt, _, _) = lines.first(where: { $0.label == "Rate Limit Resets" })
+        guard case .values(_, let values, _, let resets, _, _) = lines.first(where: { $0.label == "Rate Limit Resets" })
         else { return nil }
-        return (values.first?.number, expiriesAt)
+        return (values.first?.number, resets.map(\.expiresAt))
     }
 
     private func badge(_ lines: [MetricLine], _ label: String) -> String? {

@@ -14,7 +14,8 @@ enum LocalLimitsAPI {
             providers[providerID] = WireProvider(
                 snapshot: snapshot,
                 descriptors: descriptors,
-                generatedAt: state.generatedAt
+                generatedAt: state.generatedAt,
+                paceInput: state.paceInputs.map { $0[providerID] }
             )
         }
         let errors = providerIDs.compactMap { providerID in
@@ -59,7 +60,10 @@ enum LocalLimitsAPI {
         let stale: Bool
         let resources: [String: WireResource]
 
-        init(snapshot: ProviderSnapshot, descriptors: [WidgetDescriptor], generatedAt: Date) {
+        init(
+            snapshot: ProviderSnapshot, descriptors: [WidgetDescriptor], generatedAt: Date,
+            paceInput: PacePlanner.Input??
+        ) {
             displayName = snapshot.displayName
             plan = snapshot.plan
             fetchedAt = OpenUsageISO8601.string(from: snapshot.refreshedAt)
@@ -71,12 +75,58 @@ enum LocalLimitsAPI {
             for descriptor in descriptors {
                 guard let line = snapshot.line(label: descriptor.metricLabel) else { continue }
                 for resource in descriptor.limitResources {
-                    if let value = WireResource(resource: resource, line: line) {
+                    if var value = WireResource(resource: resource, line: line) {
+                        if let paceInput, resource.kind == .consumption {
+                            value.pace = WirePace(
+                                resource: resource.key, line: line, input: paceInput, at: generatedAt
+                            )
+                        }
                         resources[resource.key] = value
                     }
                 }
             }
             self.resources = resources
+        }
+    }
+
+    private struct WirePace: Encodable {
+        let value: Double
+        let plain: Double
+        let planned: PacePlanner.PlannedReset?
+
+        init?(resource: String, line: MetricLine, input: PacePlanner.Input?, at now: Date) {
+            guard let window = PacePlanner.Window(line: line),
+                  let plan = input?.plan(for: resource, window: window, at: now)
+                    ?? PacePlanner.LimitPlan(plainWindow: window, at: now) else { return nil }
+            value = Self.rounded(plan.pace)
+            plain = Self.rounded(plan.plain)
+            planned = plan.plannedReset
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case value, plain, targetAt, resetID = "resetId"
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(value, forKey: .value)
+            try container.encode(plain, forKey: .plain)
+            try container.encode(planned.map { OpenUsageISO8601.string(from: $0.target) }, forKey: .targetAt)
+            try container.encode(planned?.itemID, forKey: .resetID)
+        }
+
+        private static func rounded(_ percent: Double) -> Double { (percent * 10).rounded() / 10 }
+    }
+
+    private struct WireReset: Encodable {
+        let id: String
+        let expiresAt: String
+        let type: RateLimitReset.Kind
+
+        init(_ reset: RateLimitReset) {
+            id = reset.id
+            expiresAt = OpenUsageISO8601.string(from: reset.expiresAt)
+            type = reset.type
         }
     }
 
@@ -91,7 +141,9 @@ enum LocalLimitsAPI {
         var resetsAt: String?
         var windowSeconds: Double?
         var expiresAt: [String]?
+        var items: [WireReset]?
         var estimated: Bool?
+        var pace: WirePace?
 
         init?(resource: LimitResourceDescriptor, line: MetricLine) {
             kind = resource.kind
@@ -112,9 +164,9 @@ enum LocalLimitsAPI {
                 )
 
             case (.value(let expectedKind, let expectedLabel),
-                  .values(_, let values, _, let expiries, _, _)),
+                  .values(_, let values, _, let resets, _, _)),
                  (.progressOrValue(let expectedKind, let expectedLabel),
-                  .values(_, let values, _, let expiries, _, _)):
+                  .values(_, let values, _, let resets, _, _)):
                 guard let metric = values.first(where: { value in
                     value.kind == expectedKind && (expectedLabel == nil || value.label == expectedLabel)
                 }) else { return nil }
@@ -124,7 +176,8 @@ enum LocalLimitsAPI {
                 } else {
                     used = metric.number
                 }
-                expiresAt = expiries.isEmpty ? nil : expiries.sorted().map(OpenUsageISO8601.string(from:))
+                expiresAt = resets.isEmpty ? nil : resets.map(\.expiresAt).sorted().map(OpenUsageISO8601.string(from:))
+                items = resets.isEmpty ? nil : resets.soonestFirst().map(WireReset.init)
                 estimated = resource.estimated || metric.estimated ? true : nil
 
             default:

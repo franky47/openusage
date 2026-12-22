@@ -1,8 +1,8 @@
 import Foundation
 import Observation
 
-/// User preferences for quota pace notifications: the three per-milestone triggers (no master switch —
-/// turn all three off to silence). All default OFF; the app requests notification authorization the
+/// User preferences for quota notifications: the three pace milestones and "Use Your Reset" (no master
+/// switch — turn all four off to silence). All default OFF; the app requests notification authorization the
 /// first time a trigger is turned on, so a fresh install stays quiet until the user opts in.
 ///
 /// Persisted in `UserDefaults` (each key independently, with an unset key defaulting to `false`).
@@ -15,6 +15,7 @@ final class NotificationSettingsStore {
     private static let underTenKey = "openusage.notifications.underTenPercent"
     private static let healthyToCloseKey = "openusage.notifications.healthyToClose"
     private static let closeToRunningOutKey = "openusage.notifications.closeToRunningOut"
+    private static let useYourResetKey = "openusage.notifications.useYourReset"
 
     /// Alert the first time a metric drops under 10% remaining for the period.
     var underTenPercent: Bool {
@@ -31,11 +32,17 @@ final class NotificationSettingsStore {
         didSet { defaults.set(closeToRunningOut, forKey: Self.closeToRunningOutKey) }
     }
 
+    /// Alert when it is time to use a banked reset that the pace line plans for.
+    var useYourReset: Bool {
+        didSet { defaults.set(useYourReset, forKey: Self.useYourResetKey) }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.underTenPercent = defaults.bool(forKey: Self.underTenKey, default: false)
         self.healthyToClose = defaults.bool(forKey: Self.healthyToCloseKey, default: false)
         self.closeToRunningOut = defaults.bool(forKey: Self.closeToRunningOutKey, default: false)
+        self.useYourReset = defaults.bool(forKey: Self.useYourResetKey, default: false)
     }
 
     /// The per-milestone toggles as the pure logic consumes them.
@@ -49,13 +56,14 @@ final class NotificationSettingsStore {
 
     /// True when at least one trigger is on — used to decide whether to request authorization (when the
     /// first trigger is turned on) and whether the Settings permission notice should show. Turning all
-    /// three off silences everything.
-    var anyEnabled: Bool { underTenPercent || healthyToClose || closeToRunningOut }
+    /// four off silences everything.
+    var anyEnabled: Bool { underTenPercent || healthyToClose || closeToRunningOut || useYourReset }
 
-    /// Restores all three triggers to their default (off) — the Settings "Reset All Settings" path.
+    /// Restores all four triggers to their default (off) — the Settings "Reset All Settings" path.
     func resetToDefaults() {
         underTenPercent = false
         healthyToClose = false
         closeToRunningOut = false
+        useYourReset = false
     }
 }

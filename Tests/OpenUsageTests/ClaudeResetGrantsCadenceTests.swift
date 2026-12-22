@@ -57,6 +57,33 @@ final class ClaudeResetGrantsCadenceTests: XCTestCase {
         XCTAssertEqual(usageQueries(http), [nil, "cedar_ember=1&skip_spend=1", nil])
     }
 
+    func testOnlyAnAnswerWithoutGrantsMeansNoResets() async {
+        let cases: [(status: Int, body: String, hasNoResets: Bool)] = [
+            (200, #"{"cedar_ember":null}"#, true),
+            (200, #"{"cedar_ember":{"eligible":true,"grants":[{"id":"g"}]}}"#, false),
+            (200, #"{"cedar_ember":"soon"}"#, false),
+            (429, "", false)
+        ]
+        for (status, body, hasNoResets) in cases {
+            let clock = TestClock(Self.start)
+            let http = RoutingHTTPClient { request in
+                guard request.url.path == "/api/oauth/usage" else {
+                    return HTTPResponse(statusCode: 404, headers: [:], body: Data())
+                }
+                return request.isClaudeResetGrantsCheck
+                    ? HTTPResponse(statusCode: status, headers: [:], body: Data(body.utf8)) : Self.usage()
+            }
+            let provider = makeProvider(http: http, clock: clock)
+
+            for minutes in [0.0, 5] {
+                clock.set(Self.start.addingTimeInterval(minutes * 60))
+                let snapshot = await provider.refresh()
+                XCTAssertEqual(snapshot.hasNoResets, hasNoResets, body)
+                XCTAssertNil(resetsAvailable(snapshot.lines), body)
+            }
+        }
+    }
+
     func testHeldResetGrantDropsOnceItsDeadlinePasses() async {
         let clock = TestClock(Self.start)
         let deadline = Self.start.addingTimeInterval(10 * 60)
@@ -173,6 +200,46 @@ final class ClaudeResetGrantsCadenceTests: XCTestCase {
         }
         XCTAssertEqual(used, 77)
         XCTAssertEqual(resetsAvailable(snapshot.lines), 2)
+    }
+
+    func testRawClearsAreLoggedOncePerChange() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClaudeResetGrantsCadenceTests.\(UUID().uuidString)", isDirectory: true)
+        let sink = LogFile(directory: directory, fileName: "OpenUsage.log")
+        sink.open()
+        let originalSink = AppLog.sink
+        AppLog.sink = sink
+        AppLog.reloadLevel(.info)
+        defer {
+            AppLog.sink = originalSink
+            AppLog.reloadLevel()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let clock = TestClock(Self.start)
+        let changesAt = Self.start.addingTimeInterval(3 * 3_600)
+        let http = RoutingHTTPClient { request in
+            guard request.url.path == "/api/oauth/usage" else {
+                return HTTPResponse(statusCode: 404, headers: [:], body: Data())
+            }
+            guard request.isClaudeResetGrantsCheck else { return Self.usage() }
+            let clears = clock.now < changesAt ? #"["seven_day"]"# : #"[{"model":"fable"}]"#
+            return HTTPResponse(statusCode: 200, headers: [:], body: Data(
+                #"{"cedar_ember":{"eligible":true,"grants":[{"id":"g","resets_left":1,"clears":\#(clears)}]}}"#.utf8))
+        }
+        let provider = makeProvider(http: http, clock: clock)
+        for hour in [0, 2, 4, 6] {
+            clock.set(Self.start.addingTimeInterval(Double(hour) * 3_600))
+            _ = await provider.refresh()
+        }
+
+        XCTAssertEqual(http.requests.filter { $0.isClaudeResetGrantsCheck }.count, 4)
+        let log = try String(contentsOf: directory.appendingPathComponent("OpenUsage.log"), encoding: .utf8)
+        let clears = log.split(separator: "\n").filter { $0.contains("reset grant g ") }.map { String($0) }
+        XCTAssertEqual(clears.count, 3, log)
+        XCTAssertTrue(clears[0].hasSuffix(#"[INFO] [plugin:claude] reset grant g clears ["seven_day"]"#), clears[0])
+        XCTAssertTrue(clears[1].hasSuffix(#"[INFO] [plugin:claude] reset grant g clears [{"model":"fable"}]"#), clears[1])
+        XCTAssertTrue(clears[2].contains("[WARN]"), clears[2])
     }
 
     // MARK: - Helpers

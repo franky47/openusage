@@ -70,6 +70,9 @@ The UI reads from a few observable stores:
 - `LayoutStore` — which metrics are shown, the provider/metric order, and which metrics are starred for the
   menu bar.
 - `ProviderEnablementStore` — which providers the user has turned on or off.
+- `UsageHistoryStore` — the history of each card's limits, appended to monthly JSONL files by the app only.
+  It keeps the last 35 days in memory. This is separate from the daily spend history that iCloud syncs.
+  `CardPaceHistory` turns it into the input of `PacePlanner`, which the rows, the alerts and the local API share.
 - `ICloudUsageSyncStore` — one coordinated, atomic history file per Mac, iCloud metadata notifications,
   and the visible device/error state. File access is injected for lifecycle and failure tests.
 

@@ -1,12 +1,16 @@
 import XCTest
 @testable import OpenUsage
 
-/// The reset-credit claim: request shape, outcome decoding, expiry→id matching, and the service's full
+/// The reset-credit claim: request shape, outcome decoding, credit matching, and the service's full
 /// list→consume flow — all through a stub HTTP client (the real endpoint is never touched; the protocol
 /// itself was verified live once, see docs/research/codex-reset-credit-claim.md).
 @MainActor
 final class CodexResetClaimTests: XCTestCase {
     private nonisolated static let expiry = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private nonisolated static let reset = RateLimitReset(
+        id: "RateLimitResetCredit_target", expiresAt: expiry, type: .codexCredit
+    )
 
     /// Counts refreshAfterClaim invocations from the service's async context.
     private final class RefreshCounter: @unchecked Sendable {
@@ -103,34 +107,26 @@ final class CodexResetClaimTests: XCTestCase {
         )
     }
 
-    // MARK: - Expiry → credit-id matching
+    // MARK: - Credit matching
 
-    func testCreditMatchingByExpiry() throws {
+    func testCreditIsMatchedByIDAndAvailability() throws {
+        let target = "RateLimitResetCredit_target"
         let body = try XCTUnwrap(ProviderParse.jsonObject(Self.listBody()))
-        XCTAssertEqual(
-            CodexResetClaimService.creditID(in: body, expiringAt: Self.expiry),
-            "RateLimitResetCredit_target"
-        )
-        // Sub-second truncation is tolerated; a different credit's expiry is not.
-        XCTAssertEqual(
-            CodexResetClaimService.creditID(in: body, expiringAt: Self.expiry.addingTimeInterval(0.5)),
-            "RateLimitResetCredit_target"
-        )
-        XCTAssertNil(CodexResetClaimService.creditID(in: body, expiringAt: Self.expiry.addingTimeInterval(3600)))
-    }
+        XCTAssertTrue(CodexResetClaimService.hasAvailableCredit(target, in: body))
+        XCTAssertFalse(CodexResetClaimService.hasAvailableCredit("RateLimitResetCredit_gone", in: body))
 
-    func testCreditMatchingSkipsNonAvailableStatusButKeepsMissingStatus() throws {
         let redeemed = try XCTUnwrap(ProviderParse.jsonObject(Self.listBody(status: "redeemed")))
-        XCTAssertNil(CodexResetClaimService.creditID(in: redeemed, expiringAt: Self.expiry))
+        XCTAssertFalse(CodexResetClaimService.hasAvailableCredit(target, in: redeemed))
 
         // No `status` field at all counts as available — mirrors the mapper's filter.
-        let noStatus = try XCTUnwrap(ProviderParse.jsonObject(Data(
-            #"{"credits": [{"id": "RateLimitResetCredit_bare", "expires_at": \#(Self.expiry.timeIntervalSince1970)}]}"#.utf8
-        )))
-        XCTAssertEqual(
-            CodexResetClaimService.creditID(in: noStatus, expiringAt: Self.expiry),
-            "RateLimitResetCredit_bare"
-        )
+        let noStatus = try XCTUnwrap(ProviderParse.jsonObject(Data(#"{"credits": [{"id": "bare"}]}"#.utf8)))
+        XCTAssertTrue(CodexResetClaimService.hasAvailableCredit("bare", in: noStatus))
+    }
+
+    func testACreditWithoutAnIDCannotBeClaimed() {
+        let (service, _) = makeService()
+        XCTAssertTrue(service.canClaim(Self.reset))
+        XCTAssertFalse(service.canClaim(RateLimitReset(id: "no-id#0", expiresAt: Self.expiry, type: .unknown)))
     }
 
     // MARK: - Full claim flow
@@ -139,7 +135,7 @@ final class CodexResetClaimTests: XCTestCase {
         let refreshes = RefreshCounter()
         let (service, http) = makeService(refreshes: refreshes)
 
-        let outcome = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let outcome = await service.claim(Self.reset, redeemRequestID: "redeem-1")
 
         XCTAssertEqual(outcome, .success)
         XCTAssertEqual(refreshes.count, 1, "a successful claim forces a Codex refresh before returning")
@@ -148,7 +144,7 @@ final class CodexResetClaimTests: XCTestCase {
         let consumeRequest = try XCTUnwrap(http.requests.last)
         let body = try XCTUnwrap(consumeRequest.body)
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
-        XCTAssertEqual(payload["credit_id"], "RateLimitResetCredit_target", "the freshly matched id, by expiry")
+        XCTAssertEqual(payload["credit_id"], "RateLimitResetCredit_target", "the credit the user picked")
         XCTAssertEqual(payload["redeem_request_id"], "redeem-1", "the caller's idempotency key, verbatim")
     }
 
@@ -159,11 +155,30 @@ final class CodexResetClaimTests: XCTestCase {
             refreshes: refreshes
         )
 
-        let outcome = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let outcome = await service.claim(Self.reset, redeemRequestID: "redeem-1")
 
         XCTAssertEqual(outcome, .noCredit)
         XCTAssertEqual(http.requests.map(\.url), [CodexUsageClient.resetCreditsURL], "no consume POST is ever sent")
         XCTAssertEqual(refreshes.count, 1, "the raced-away credit triggers a refresh to reconcile the timeline")
+    }
+
+    func testOnlyASuccessfulClaimIsReportedAsUsedAndBeforeTheRefresh() async {
+        for (code, expected) in [
+            ("reset", ["used RateLimitResetCredit_target", "refresh"]), ("nothing_to_reset", ["refresh"])
+        ] {
+            var events: [String] = []
+            let service = CodexResetClaimService(
+                usageClient: CodexUsageClient(http: RoutingHTTPClient { request in
+                    HTTPResponse(statusCode: 200, headers: [:], body: request.method == "POST"
+                        ? Self.consumeBody(code: code) : Self.listBody())
+                }),
+                credentialCandidates: { [("token-123", "acct-456")] },
+                onResetUsed: { events.append("used \($0.itemID)") },
+                refreshAfterClaim: { events.append("refresh") }
+            )
+            _ = await service.claim(Self.reset, redeemRequestID: "redeem-1")
+            XCTAssertEqual(events, expected)
+        }
     }
 
     func testClaimFailuresNeverRefreshAndNeverThrow() async {
@@ -171,14 +186,14 @@ final class CodexResetClaimTests: XCTestCase {
 
         // List fetch fails.
         let (listFails, _) = makeService(listStatus: 503, refreshes: refreshes)
-        let listOutcome = await listFails.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let listOutcome = await listFails.claim(Self.reset, redeemRequestID: "redeem-1")
         XCTAssertEqual(listOutcome, .failed)
 
         // Consume returns a non-2xx.
         let (consumeFails, _) = makeService(
             consumeStatus: 500, consumeBody: Data("gateway error".utf8), refreshes: refreshes
         )
-        let consumeOutcome = await consumeFails.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let consumeOutcome = await consumeFails.claim(Self.reset, redeemRequestID: "redeem-1")
         XCTAssertEqual(consumeOutcome, .failed)
 
         // No credentials at all.
@@ -190,7 +205,7 @@ final class CodexResetClaimTests: XCTestCase {
             credentialCandidates: { [] },
             refreshAfterClaim: { refreshes.count += 1 }
         )
-        let credentialOutcome = await noCredentials.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let credentialOutcome = await noCredentials.claim(Self.reset, redeemRequestID: "redeem-1")
         XCTAssertEqual(credentialOutcome, .failed)
 
         XCTAssertEqual(refreshes.count, 0, "failures leave the snapshot alone")
@@ -203,7 +218,7 @@ final class CodexResetClaimTests: XCTestCase {
             refreshes: refreshes
         )
 
-        let outcome = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let outcome = await service.claim(Self.reset, redeemRequestID: "redeem-1")
 
         XCTAssertEqual(outcome, .nothingToReset)
         XCTAssertEqual(refreshes.count, 1)
@@ -233,18 +248,24 @@ final class CodexResetClaimTests: XCTestCase {
                 return HTTPResponse(statusCode: 500, headers: [:], body: Data())
             }
         }
+        let clock = TestClock(Self.expiry)
+        var used: [SpentReset] = []
         let service = CodexResetClaimService(
             usageClient: CodexUsageClient(http: http),
-            credentialCandidates: { [("token-123", "acct-456")] }
+            credentialCandidates: { [("token-123", "acct-456")] },
+            onResetUsed: { used.append($0) },
+            now: { clock.now }
         )
 
-        let first = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
-        let retry = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let first = await service.claim(Self.reset, redeemRequestID: "redeem-1")
+        clock.set(Self.expiry.addingTimeInterval(600))
+        let retry = await service.claim(Self.reset, redeemRequestID: "redeem-1")
 
         XCTAssertEqual(first, .success)
         XCTAssertEqual(retry, .success, "already_redeemed proves the original claim landed")
         XCTAssertEqual(listCalls.count, 1, "the replay skips re-matching entirely")
         XCTAssertEqual(consumeCalls.count, 2)
+        XCTAssertEqual(used.map(\.sentAt), [Self.expiry, Self.expiry], "both answers are about the first request")
         let replay = try XCTUnwrap(http.requests.last)
         let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(replay.body)) as? [String: String])
         XCTAssertEqual(payload["credit_id"], "RateLimitResetCredit_target", "the originally matched credit id")
@@ -275,7 +296,7 @@ final class CodexResetClaimTests: XCTestCase {
             credentialCandidates: { [("stale-token", "acct-old"), ("live-token", "acct-456")] }
         )
 
-        let outcome = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let outcome = await service.claim(Self.reset, redeemRequestID: "redeem-1")
 
         XCTAssertEqual(outcome, .success)
         let consume = try XCTUnwrap(http.requests.last)
@@ -305,7 +326,7 @@ final class CodexResetClaimTests: XCTestCase {
             credentialCandidates: { [("shared-token", "acct-A"), ("shared-token", "acct-B")] }
         )
 
-        let outcome = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let outcome = await service.claim(Self.reset, redeemRequestID: "redeem-1")
 
         XCTAssertEqual(outcome, .success)
         let consume = try XCTUnwrap(http.requests.last)
@@ -319,7 +340,7 @@ final class CodexResetClaimTests: XCTestCase {
             credentialCandidates: { [("stale-1", nil), ("stale-2", nil)] }
         )
 
-        let outcome = await service.claim(creditExpiringAt: Self.expiry, redeemRequestID: "redeem-1")
+        let outcome = await service.claim(Self.reset, redeemRequestID: "redeem-1")
 
         XCTAssertEqual(outcome, .failed)
         XCTAssertEqual(http.requests.count, 2, "every candidate is tried once, then the claim fails loudly")

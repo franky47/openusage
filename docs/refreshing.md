@@ -36,6 +36,22 @@ refresh; the one-shot CLI drains pending writes before it exits.
 The append-only scanner is adapted from Runway (mstallone/runway, MIT). The Codex line scan checks
 event markers in one pass, also adapted from Runway #45.
 
+## Limit history
+
+After each successful refresh, OpenUsage adds your limits to a history in
+`~/Library/Application Support/OpenUsage/history/`, with one file per month (UTC).
+A development build uses `history-dev/` instead.
+
+- It writes a limit when the used amount, the reset time or the whole pace percentage changed, or when
+  the last entry is 30 minutes old.
+- It writes the resets you hold when they change or once a week, and each reset you use. For Claude and Codex it also
+  notices a weekly reset used outside OpenUsage, from the jump in the limit.
+- It writes the [pace line](pacing.md) with each limit, and each point where the line changes course.
+- Cached values, failed refreshes and the last good values shown while Anthropic blocks updates add
+  nothing. The `openusage` command never writes to the history.
+- The history stays on this Mac forever and is never synced. If a write fails, the error goes to the
+  [log](logging.md) and the app keeps running.
+
 ## When a fetch fails
 
 A failed refresh **never wipes your data**: the last good values stay on screen, and a small warning triangle appears next to the provider's name — hover it for the error message (e.g. "Not logged in"). The error clears on the next successful refresh.

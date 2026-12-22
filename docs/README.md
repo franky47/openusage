@@ -6,6 +6,7 @@ What the app does and how it behaves. These pages describe **behavior, not visua
 
 - [Dashboard](dashboard.md) — the popover: rows, toggles, reordering, keyboard shortcuts
 - [Menu bar](menu-bar.md) — pinning metrics into the menu bar
+- [Pacing](pacing.md) — what the pace line is, and how it plans for the resets you hold
 - [Settings](settings.md) — every option, what it changes
 - [Refreshing & caching](refreshing.md) — when data updates and what happens when a fetch fails
 - [iCloud Sync](icloud-sync.md) — how spend history is combined across Macs

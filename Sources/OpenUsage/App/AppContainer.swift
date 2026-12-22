@@ -10,6 +10,7 @@ final class AppContainer {
     let registry: WidgetRegistry
     let layout: LayoutStore
     let dataStore: WidgetDataStore
+    let usageHistory: UsageHistoryStore
     /// Opt-in private iCloud document sync for additive machine-local daily history.
     let iCloudSync: ICloudUsageSyncStore
     /// Single source of truth for which providers the user has turned off. Both stores consult it (via
@@ -19,7 +20,7 @@ final class AppContainer {
     /// `APIKeyManaging`. Each matching Customize provider detail shows an API Key section and writes
     /// changes through the capability. Empty when no installed provider needs a user key.
     let apiKeyProviders: [any APIKeyManaging]
-    /// Quota pace notification preferences (three independent triggers). Drives the Settings section
+    /// Quota notification preferences (four independent triggers). Drives the Settings section
     /// and is read by `WidgetDataStore.evaluateNotifications`.
     let notificationSettings: NotificationSettingsStore
     /// Anonymous usage telemetry (mandatory daily activity and crashes, optional provider rollups).
@@ -95,6 +96,14 @@ final class AppContainer {
             notificationSettings: { notificationSettings },
             providerIdentityKeys: accountAssembly.identityKeysByCard
         )
+        let usageHistory = UsageHistoryStore()
+        Task { await usageHistory.load() }
+        dataStore.onLimitsFetched = { snapshot in
+            usageHistory.record(snapshot, descriptors: registry.limitDescriptorsByProvider[snapshot.providerID] ?? [])
+        }
+        dataStore.paceInput = { usageHistory.paceInputs?[$0] }
+        dataStore.usageRecords = { id in usageHistory.records.filter { $0.cardID == id } }
+        self.usageHistory = usageHistory
         let iCloudSync = ICloudUsageSyncStore(dataStore: dataStore)
         // Re-enabling a provider should fetch it promptly, so clear any leftover failure backoff before
         // the enablement wake refreshes. `weak` breaks the cycle (dataStore already captures enablement).
@@ -138,6 +147,7 @@ final class AppContainer {
             resetClaims[id] = CodexResetClaimService(
                 authStore: codex.authStore,
                 usageClient: codex.usageClient,
+                onResetUsed: { usageHistory.recordResetUsed(cardID: id, $0) },
                 refreshAfterClaim: { [weak dataStore] in
                     await ResetClaimRefresh.run(dataStore: dataStore, providerID: id, tag: "codex")
                 }
@@ -145,9 +155,13 @@ final class AppContainer {
         }
         for claude in providers.compactMap({ $0 as? ClaudeProvider }) {
             let id = claude.provider.id
-            resetClaims[id] = ClaudeResetClaimService(provider: claude, refreshAfterClaim: { [weak dataStore] in
-                await ResetClaimRefresh.run(dataStore: dataStore, providerID: id, tag: "claude")
-            })
+            resetClaims[id] = ClaudeResetClaimService(
+                provider: claude,
+                onResetUsed: { usageHistory.recordResetUsed(cardID: id, $0) },
+                refreshAfterClaim: { [weak dataStore] in
+                    await ResetClaimRefresh.run(dataStore: dataStore, providerID: id, tag: "claude")
+                }
+            )
         }
         self.resetClaims = resetClaims
 
@@ -189,7 +203,9 @@ final class AppContainer {
                 knownIDs: Set(registry.providers.map(\.id)),
                 snapshots: dataStore.snapshots,
                 limitDescriptors: registry.limitDescriptorsByProvider,
-                errors: dataStore.providerErrors
+                errors: dataStore.providerErrors,
+                paceInputs: usageHistory.paceInputs,
+                history: usageHistory.records
             )
         })
         localAPI.start()

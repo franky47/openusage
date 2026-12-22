@@ -32,14 +32,14 @@ struct WidgetData: Hashable {
     /// always show the tick when a reset window exists; this toggle only adds it on blue.
     var alwaysShowPacing: Bool = false
     var resetsAt: Date?
-    /// Zero or more future expiry instants surfaced in the row's hover tooltip (Codex rate-limit-reset
-    /// credits — one entry per still-available credit). Empty for every other row. Kept as raw `Date`s so
-    /// the tooltip formats live and follows the global relative/absolute mode (see `expiryTooltip`).
-    var expiriesAt: [Date] = []
+    /// The banked resets behind the Rate Limit Resets row, one per reset still held. Empty for every
+    /// other row. Their expiries stay raw `Date`s so the tooltip formats live and follows the global
+    /// relative/absolute mode (see `expiryTooltip`).
+    var resets: [RateLimitReset] = []
     /// Descriptor opt-in marking this as the Codex rate-limit-reset-credits row. When set, the value
     /// column reveals the resets popover on hover (a timeline of each credit's expiry, or an empty
     /// state when none are available) and lights up like the spend rows — so it stays reachable even
-    /// at "0 available", where `expiriesAt` is empty. Off for every other row.
+    /// at "0 available", where `resets` is empty. Off for every other row.
     var showsResetExpiries: Bool = false
     /// Names of models this period's spend used that have no known price. Their usage is excluded
     /// unless a fallback estimate is enabled; either way the missing-price warning stays visible.
@@ -106,6 +106,8 @@ struct WidgetData: Hashable {
     var isChart: Bool = false
     var chartPoints: [MetricChartPoint] = []
     var chartNote: String?
+    /// Set by `WidgetDataStore` when the card's pace planner knows this row's window.
+    var plannedPace: PlannedPace?
 
     var isBounded: Bool { limit != nil }
 
@@ -361,13 +363,13 @@ struct WidgetData: Hashable {
     /// Visual status for rows carrying reset-credit expiries. Recomputes on the popover's 30s tick because
     /// the row keeps ticking while it carries expiries.
     func expirySeverity(now: Date = Date()) -> MeterSeverity? {
-        guard hasData, let soonest = expiriesAt.min() else { return nil }
+        guard hasData, let soonest = resets.map(\.expiresAt).min() else { return nil }
         return Self.expirySeverity(secondsRemaining: soonest.timeIntervalSince(now))
     }
 
     /// The available reset-credit count backing a `showsResetExpiries` row (its "N available" figure).
     /// Lets the popover tell "no credits" (empty state) from "credits whose per-credit expiries we
-    /// couldn't fetch" — the usage-body fallback carries the count but no expiry list, so `expiriesAt`
+    /// couldn't fetch" — the usage-body fallback carries the count but no per-reset list, so `resets`
     /// is empty while the row still reads e.g. "3 available".
     var resetCreditCount: Int {
         Int((selectedValues.first?.number ?? 0).rounded(.down))
@@ -379,9 +381,9 @@ struct WidgetData: Hashable {
     /// a numbered list under a "Resets expire in:" / "Resets expire:" header. `nil` when the row carries
     /// no expiries, so non-reset rows fall through to their figures tooltip.
     var expiryTooltip: String? {
-        guard hasData, !expiriesAt.isEmpty else { return nil }
+        guard hasData, !resets.isEmpty else { return nil }
         let now = Date()
-        let sorted = expiriesAt.sorted()
+        let sorted = resets.map(\.expiresAt).sorted()
         if sorted.count == 1 {
             return Formatters.deadlineLabel("Reset expires", at: sorted[0], mode: resetDisplayMode, now: now)
         }
@@ -504,6 +506,7 @@ extension WidgetData {
         // A "Not started" session has nothing to pace yet — present a calm bar with no projection
         // copy or tick, so the bar and its hover never contradict the trailing "Not started" label.
         if isFreshSessionWindow(now: now) { return absoluteLevelState(used: used, limit: limit) }
+        if let planned = plannedMeterState(now: now) { return planned }
 
         if let ctx = paceContext,
            let result = Pace.evaluate(used: used, limit: ctx.limit, resetsAt: ctx.resetsAt,
@@ -514,7 +517,7 @@ extension WidgetData {
             case .onTrack:
                 // A whole-percent 1% reading at the projection gate can land exactly on the limit.
                 // Keep the same near-empty safeguard as `.behind` so it never becomes a red alarm.
-                guard used / ctx.limit >= 0.05 else { return absoluteLevelState(used: used, limit: limit) }
+                guard used / ctx.limit >= Pace.minimumTrustedShare else { return absoluteLevelState(used: used, limit: limit) }
                 let projected = result.projectedUsage / ctx.limit
                 let spare = Int(((1 - projected) * 100).rounded())
                 guard spare >= 1 else { return .runningOut(eta: nil, projectedFraction: projected) }
@@ -525,7 +528,7 @@ extension WidgetData {
                 // left. When >95% of the quota clearly remains (used below
                 // 5%), distrust the projection entirely and use the absolute level bands instead — a
                 // calm bar with no projection copy, never a fabricated "~N% left at reset" cushion.
-                guard used / ctx.limit >= 0.05 else { return absoluteLevelState(used: used, limit: limit) }
+                guard used / ctx.limit >= Pace.minimumTrustedShare else { return absoluteLevelState(used: used, limit: limit) }
                 let eta = Pace.secondsToRunOut(used: used, limit: ctx.limit, resetsAt: ctx.resetsAt,
                                                periodDuration: ctx.period, now: now)
                     .flatMap { Formatters.deadlineLabel("Limit", at: now.addingTimeInterval($0),
@@ -540,7 +543,7 @@ extension WidgetData {
     /// Color from the share used when there's no trustworthy pace projection (no reset window, or a
     /// projection deliberately distrusted near-empty): yellow at 80% used, red at 90%, blue below.
     /// Carries no projection copy or tick — a plain level reading.
-    private func absoluteLevelState(used: Double, limit: Double) -> MeterState {
+    func absoluteLevelState(used: Double, limit: Double) -> MeterState {
         let percentUsed = (min(max(used / limit, 0), 1) * 100).rounded()
         if percentUsed >= 90 { return .level(.critical) }
         if percentUsed >= 80 { return .level(.warning) }
@@ -557,6 +560,7 @@ extension WidgetData {
         case .healthy: guard alwaysShowPacing else { return nil }
         case .closeToLimit, .runningOut: break
         }
+        if let planned = plannedPaceTick(now: now) { return planned }
         guard let ctx = paceContext else { return nil }
         let windowStart = ctx.resetsAt.addingTimeInterval(-ctx.period)
         let elapsed = now.timeIntervalSince(windowStart)

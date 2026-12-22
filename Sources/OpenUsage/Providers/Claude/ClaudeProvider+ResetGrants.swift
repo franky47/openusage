@@ -11,20 +11,20 @@ struct ClaudeResetGrantsCheck {
 extension ClaudeProvider {
     static let resetGrantsCheckInterval: TimeInterval = 60 * 60
 
-    /// The Rate Limit Resets row, asking Anthropic at most once an hour per login. Claude Code itself only
+    /// What the Rate Limit Resets row shows, asking Anthropic at most once an hour per login. Claude Code itself only
     /// asks occasionally, and sending the reset-grants request on every refresh came with sustained 429s
     /// on the usage endpoint (issue #1355). Runs after a successful usage fetch, so the token is known-good
     /// and a failure here only costs the row, never the bars.
-    func resetGrantsLine(
+    func resetGrantsStatus(
         credentials: ClaudeOAuth,
         expectedGeneration: ClaudeCredentialGeneration,
         forceDesktopFallback: Bool
-    ) async throws -> MetricLine? {
+    ) async throws -> ClaudeResetGrantStatus? {
         let fingerprint = Self.credentialFingerprint(credentials)
         let now = now()
         let previous = resetGrantsCheck?.credentialFingerprint == fingerprint ? resetGrantsCheck : nil
         if let previous, now.timeIntervalSince(previous.checkedAt) < Self.resetGrantsCheckInterval {
-            return previous.status?.line(now: now)
+            return previous.status
         }
         let epoch = resetClaimEpoch
         do {
@@ -33,15 +33,16 @@ extension ClaudeProvider {
             )
             try await checkCredentialGeneration(expectedGeneration, forceDesktopFallback: forceDesktopFallback)
             let status = try ClaudeUsageMapper.mapResetGrantStatus(response)
+            logChangedClears(status)
             // A claim landed while this read was in flight: the answer predates it, so leave the cache
             // empty for the post-claim refresh to re-read.
-            guard resetClaimEpoch == epoch else { return status?.line(now: now) }
+            guard resetClaimEpoch == epoch else { return status }
             resetGrantsCheck = ClaudeResetGrantsCheck(credentialFingerprint: fingerprint, checkedAt: now, status: status)
-            return status?.line(now: now)
+            return status
         } catch let error as ClaudeAuthError where error == .credentialsChanged {
             throw error
         } catch {
-            let held = previous?.status?.line(now: now)
+            let held = previous?.status
             // A cancelled refresh is not a verdict on the endpoint; let the next refresh try again.
             guard !Task.isCancelled else { return held }
             try await checkCredentialGeneration(expectedGeneration, forceDesktopFallback: forceDesktopFallback)
@@ -52,6 +53,18 @@ extension ClaudeProvider {
                 credentialFingerprint: fingerprint, checkedAt: now, status: previous?.status
             )
             return held
+        }
+    }
+
+    /// Keeps the raw `clears` list of every grant in the log, to learn the names Anthropic uses.
+    private func logChangedClears(_ status: ClaudeResetGrantStatus?) {
+        let tag = LogTag.plugin("claude")
+        for grant in status?.grants ?? [] where loggedGrantClears[grant.id] != grant.rawClears {
+            loggedGrantClears[grant.id] = grant.rawClears
+            AppLog.info(tag, "reset grant \(grant.id) clears \(grant.rawClears)")
+            if grant.type == .unknown {
+                AppLog.warn(tag, "reset grant \(grant.id) has an unknown clears list; its type stays unknown")
+            }
         }
     }
 

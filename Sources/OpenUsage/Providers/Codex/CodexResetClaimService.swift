@@ -5,10 +5,9 @@ import Foundation
 /// The protocol was reverse-engineered from the open-source Codex CLI and verified live once; see
 /// docs/research/codex-reset-credit-claim.md.
 ///
-/// The claim re-fetches the credit list at claim time and matches the target credit by its expiry
-/// instant (the identity the popover timeline carries), rather than trusting a cached id: the list is a
-/// safe GET, the id is guaranteed fresh, and a credit that raced away (claimed from the CLI or web in
-/// the meantime) simply fails to match → `.noCredit`, exactly the truth. A successful claim awaits a
+/// The claim re-fetches the credit list at claim time and looks for the picked credit in it: the list is
+/// a safe GET, and a credit that raced away (claimed from the CLI or web in the meantime) simply fails
+/// to match → `.noCredit`, exactly the truth. A successful claim awaits a
 /// forced Codex refresh before returning, so by the time the popover shows its result banner the
 /// Session/Weekly meters and the credit count already tell the post-reset story.
 @MainActor
@@ -17,23 +16,29 @@ final class CodexResetClaimService: ResetClaimService {
 
     private let usageClient: CodexUsageClient
     private let credentialCandidates: () async -> [Credentials]
+    private let onResetUsed: (SpentReset) -> Void
     private let refreshAfterClaim: () async -> Void
-    /// The credit id each idempotency key was matched to, kept for the key's retries: if a consume
+    private let now: () -> Date
+    /// The idempotency keys whose credit was found, and when they were first sent, kept for the key's retries: if a consume
     /// succeeded but its response was lost, the credit is gone from a re-fetched list — a fresh match
     /// would misread the retry as "no longer available" instead of replaying the POST and letting the
     /// server answer `already_redeemed`. Session-lived, keyed by the popover's per-credit UUIDs.
-    private var matchedCreditIDs: [String: String] = [:]
+    private var firstSent: [String: Date] = [:]
 
     /// Test seam: injected credential candidates and refresh hook, the same `usageClient` the requests
     /// go through. Candidates are tried in order until one authenticates (see `claim`).
     init(
         usageClient: CodexUsageClient,
         credentialCandidates: @escaping () async -> [Credentials],
-        refreshAfterClaim: @escaping () async -> Void = {}
+        onResetUsed: @escaping (SpentReset) -> Void = { _ in },
+        refreshAfterClaim: @escaping () async -> Void = {},
+        now: @escaping () -> Date = Date.init
     ) {
         self.usageClient = usageClient
         self.credentialCandidates = credentialCandidates
+        self.onResetUsed = onResetUsed
         self.refreshAfterClaim = refreshAfterClaim
+        self.now = now
     }
 
     /// Production wiring: shares the Codex provider's auth store and usage client, so credential
@@ -45,6 +50,7 @@ final class CodexResetClaimService: ResetClaimService {
     convenience init(
         authStore: CodexAuthStore,
         usageClient: CodexUsageClient,
+        onResetUsed: @escaping (SpentReset) -> Void = { _ in },
         refreshAfterClaim: @escaping () async -> Void
     ) {
         self.init(
@@ -61,13 +67,16 @@ final class CodexResetClaimService: ResetClaimService {
                     return (token, candidate.auth.tokens?.accountID)
                 }
             },
+            onResetUsed: onResetUsed,
             refreshAfterClaim: refreshAfterClaim
         )
     }
 
-    /// Claims the credit expiring at `expiry`. Never throws — every failure mode is logged loudly and
-    /// collapsed to an outcome the popover can render.
-    func claim(creditExpiringAt expiry: Date, redeemRequestID: String) async -> ResetClaimOutcome {
+    func canClaim(_ reset: RateLimitReset) -> Bool { reset.type == .codexCredit }
+
+    /// Never throws — every failure mode is logged loudly and collapsed to an outcome the popover can
+    /// render.
+    func claim(_ reset: RateLimitReset, redeemRequestID: String) async -> ResetClaimOutcome {
         let candidates = await credentialCandidates()
         guard !candidates.isEmpty else {
             AppLog.error(LogTag.plugin("codex"), "reset claim: no usable Codex credentials")
@@ -77,15 +86,11 @@ final class CodexResetClaimService: ResetClaimService {
         // A retry of an idempotency key that already matched replays the exact same (key, credit) pair
         // instead of re-matching: after a consume whose response was lost, the credit is no longer in
         // the list, and only the replay lets the server's `already_redeemed` prove the claim landed.
-        let creditID: String
         var preferredCandidates = candidates
-        if let replayID = matchedCreditIDs[redeemRequestID] {
-            creditID = replayID
-        } else {
-            switch await matchCredit(expiringAt: expiry, candidates: candidates) {
-            case .matched(let id, let authenticated):
-                creditID = id
-                matchedCreditIDs[redeemRequestID] = id
+        if firstSent[redeemRequestID] == nil {
+            switch await matchCredit(reset.id, candidates: candidates) {
+            case .matched(let authenticated):
+                firstSent[redeemRequestID] = now()
                 // Lead with the credential that just authenticated the list fetch. Deduplicate by the
                 // full (token, account) pair — ChatGPT-Account-Id changes what a token is authorized
                 // for, so a same-token candidate with a different account is a distinct fallback.
@@ -95,7 +100,7 @@ final class CodexResetClaimService: ResetClaimService {
             case .noCredit:
                 // Not an error: the credit was claimed elsewhere (CLI/web) or expired since the popover
                 // rendered. The refresh reconciles the timeline with reality.
-                AppLog.warn(LogTag.plugin("codex"), "reset claim: no available credit matches the picked expiry")
+                AppLog.warn(LogTag.plugin("codex"), "reset claim: the picked credit is no longer available")
                 await refreshAfterClaim()
                 return .noCredit
             case .failed:
@@ -104,8 +109,11 @@ final class CodexResetClaimService: ResetClaimService {
         }
 
         let outcome = await consume(
-            creditID: creditID, redeemRequestID: redeemRequestID, candidates: preferredCandidates
+            creditID: reset.id, redeemRequestID: redeemRequestID, candidates: preferredCandidates
         )
+        if outcome == .success, let sentAt = firstSent[redeemRequestID] {
+            onResetUsed(.init(itemID: reset.id, resources: ["weekly"], sentAt: sentAt))
+        }
         if outcome != .failed {
             // The world changed (or turned out different from the snapshot): refresh before returning,
             // so the result banner appears over already-reconciled meters and credit count.
@@ -153,16 +161,16 @@ final class CodexResetClaimService: ResetClaimService {
     }
 
     private enum MatchResult {
-        case matched(creditID: String, credentials: Credentials)
+        case matched(Credentials)
         case noCredit
         case failed
     }
 
-    /// Fresh credit list (safe GET) → the id of the credit the user picked, matched by expiry. Tries
-    /// each credential candidate in order, moving on when one is rejected as unauthenticated (401/403)
-    /// — the same fallback the provider's probe applies — so a stale first auth file can't strand the
-    /// claim while the dashboard works off a later one.
-    private func matchCredit(expiringAt expiry: Date, candidates: [Credentials]) async -> MatchResult {
+    /// Fresh credit list (safe GET) → the login that sees the credit the user picked.
+    /// Tries each credential candidate in order, moving on when one is rejected as unauthenticated
+    /// (401/403) — the same fallback the provider's probe applies — so a stale first auth file can't
+    /// strand the claim while the dashboard works off a later one.
+    private func matchCredit(_ creditID: String, candidates: [Credentials]) async -> MatchResult {
         var lastFailure = "no credential candidate authenticated"
         for credentials in candidates {
             let list: HTTPResponse
@@ -182,24 +190,19 @@ final class CodexResetClaimService: ResetClaimService {
                 AppLog.error(LogTag.plugin("codex"), "reset claim: credit list fetch failed (\(list.statusCode))")
                 return .failed
             }
-            guard let matched = Self.creditID(in: body, expiringAt: expiry) else { return .noCredit }
-            return .matched(creditID: matched, credentials: credentials)
+            return Self.hasAvailableCredit(creditID, in: body) ? .matched(credentials) : .noCredit
         }
         AppLog.error(LogTag.plugin("codex"), "reset claim: \(lastFailure)")
         return .failed
     }
 
-    /// The id of the still-available credit whose `expires_at` matches `expiry` (±1s — the popover's
-    /// dates round-trip through the same ISO-8601 parsing as this list, so a real match is exact; the
-    /// tolerance only absorbs sub-second truncation). Mirrors the mapper's status filter: a credit with
-    /// no `status` counts as available, only an explicit non-"available" state is skipped.
-    static func creditID(in body: [String: Any], expiringAt expiry: Date) -> String? {
-        guard let credits = body["credits"] as? [[String: Any]] else { return nil }
-        return credits.first { credit in
-            if let status = credit["status"] as? String, status != "available" { return false }
-            guard let date = parseExpiry(credit["expires_at"]) else { return false }
-            return abs(date.timeIntervalSince(expiry)) < 1
-        }?["id"] as? String
+    /// Mirrors the mapper's status filter: a credit with no `status` counts as available, only an
+    /// explicit non-"available" state is skipped.
+    static func hasAvailableCredit(_ creditID: String, in body: [String: Any]) -> Bool {
+        guard let credits = body["credits"] as? [[String: Any]] else { return false }
+        return credits.contains { credit in
+            credit["id"] as? String == creditID && (credit["status"] as? String ?? "available") == "available"
+        }
     }
 
     /// Collapses a consume response to the popover's outcome. All four protocol codes arrive as HTTP
@@ -221,15 +224,5 @@ final class CodexResetClaimService: ResetClaimService {
         default:
             return .failed
         }
-    }
-
-    private static func parseExpiry(_ value: Any?) -> Date? {
-        if let string = value as? String, let date = OpenUsageISO8601.date(from: string) {
-            return date
-        }
-        if let seconds = ProviderParse.number(value) {
-            return Date(timeIntervalSince1970: seconds)
-        }
-        return nil
     }
 }

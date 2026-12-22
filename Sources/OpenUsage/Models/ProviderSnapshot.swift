@@ -16,6 +16,11 @@ struct ProviderSnapshot: Hashable, Sendable, Codable {
     /// surfaces as the provider header's amber triangle rather than blanking the provider. Cached with the
     /// snapshot; cleared on the next refresh when the condition resolves.
     var warning: String?
+    /// True when the provider couldn't read its limits and repeated the last good ones, e.g. during a
+    /// Claude rate-limit wait. The usage history skips such a snapshot.
+    var limitsAreHeld = false
+    /// True when the provider answered that the account holds no banked resets. False also when it could not say.
+    var hasNoResets = false
     /// Set only on error snapshots: a stable, non-PII bucket for the failure, read by telemetry on the
     /// failure path. Always `nil` on success (and error snapshots aren't cached), so it never persists.
     var errorCategory: ErrorCategory?

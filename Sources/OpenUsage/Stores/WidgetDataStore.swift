@@ -30,7 +30,7 @@ final class WidgetDataStore {
     private let slowProviderRefreshThreshold: TimeInterval
     /// See `defaultProviderRefreshTimeout`. Injected so tests can drive the deadline in milliseconds.
     private let providerRefreshTimeout: TimeInterval
-    /// Quota-notification preferences (three independent triggers). Injected; `nil` disables
+    /// Quota-notification preferences (four independent triggers). Injected; `nil` disables
     /// notifications entirely (tests and previews that don't wire it).
     private let notificationSettings: (@MainActor () -> NotificationSettingsStore)?
     /// Card id → the account identity currently signed in there, resolved once at launch by
@@ -92,12 +92,19 @@ final class WidgetDataStore {
     /// Owns the quota pace-notification subsystem (dedup state, fire/deliver decision, trace). This store
     /// just gathers each pass's enabled bounded metrics and delegates.
     @ObservationIgnored private let notificationEvaluator = QuotaNotificationEvaluator()
+    @ObservationIgnored private let resetAlertEvaluator: ResetAlertEvaluator
 
     /// Telemetry hook wired by `AppContainer`. Invoked once per *real* provider fetch — `.refreshed` or
     /// `.failed` only, never the cache-hit/skip/backoff outcomes that the 5-minute timer produces in
     /// bulk — so the recorder can roll daily usage and error counts up into one event per provider per
     /// day. `nil` (and so a no-op) in tests and previews. Not observable UI state.
     @ObservationIgnored var onRefreshOutcome: (@MainActor (String, RefreshOutcome, ErrorCategory?, Bool) -> Void)?
+    /// Wired by `AppContainer` to the usage history. Invoked once per successful fetch, never for a cache hit.
+    @ObservationIgnored var onLimitsFetched: (@MainActor (ProviderSnapshot) -> Void)?
+    /// Wired by `AppContainer`: the pace planner input of a card.
+    @ObservationIgnored var paceInput: @MainActor (String) -> PacePlanner.Input? = { _ in nil }
+    /// Wired by `AppContainer`: the usage history of a card, oldest first.
+    @ObservationIgnored var usageRecords: @MainActor (String) -> [UsageHistoryRecord] = { _ in [] }
     /// Wired by `ICloudUsageSyncStore`; debounced there so a concurrent provider batch produces one file.
     @ObservationIgnored var onLocalHistoryChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var peerHistoryDocuments: [UsageHistoryDocument] = []
@@ -161,6 +168,7 @@ final class WidgetDataStore {
         self.slowProviderRefreshThreshold = slowProviderRefreshThreshold
         self.providerRefreshTimeout = providerRefreshTimeout
         self.notificationSettings = notificationSettings
+        self.resetAlertEvaluator = ResetAlertEvaluator(defaults: defaults)
         self.postNotification = postNotification
             ?? { idPrefix, title, subtitle, body in
                 await AppNotifications.shared.post(idPrefix: idPrefix, title: title, subtitle: subtitle, body: body)
@@ -261,7 +269,7 @@ final class WidgetDataStore {
     /// stale "already fired" flag.
     func evaluateNotifications(now: Date = Date()) async {
         guard let settingsProvider = notificationSettings else { return }
-        let toggles = settingsProvider().toggles
+        let settings = settingsProvider()
         // Gather this pass's enabled, bounded, visible metrics — unbounded rows and charts have no pace
         // story (their meterState never fires), so they're skipped here rather than occupying state.
         // Order is the layout order; the evaluator prunes state for anything not passed this pass.
@@ -281,11 +289,23 @@ final class WidgetDataStore {
             }
         await notificationEvaluator.evaluate(
             metrics: metrics,
-            toggles: toggles,
+            toggles: settings.toggles,
             now: now,
-            providerName: { [providersByID] id in providersByID[id]?.provider.displayName ?? id },
+            providerName: cardName,
             post: postNotification
         )
+        if settings.useYourReset { await evaluateResetAlerts(now: now) }
+    }
+
+    private func evaluateResetAlerts(now: Date) async {
+        let cards = registry.providers.map(\.id).filter { isProviderEnabled($0) }.compactMap { id in
+            paceInput(id).map { ResetAlert.Card(cardID: id, input: $0, history: usageRecords(id)) }
+        }
+        await resetAlertEvaluator.evaluate(cards: cards, now: now, cardName: cardName, post: postNotification)
+    }
+
+    private func cardName(_ id: String) -> String {
+        providersByID[id]?.provider.displayName ?? id
     }
 
     /// What a single provider's refresh actually did this pass, so `refreshAll` can summarize the batch
@@ -407,6 +427,7 @@ final class WidgetDataStore {
         requestSnapshotRebuild()
         if notifyHistoryChange { onLocalHistoryChanged?() }
         AppLog.info(.refresh, "\(providerID) ok (\(durationMs)ms)")
+        onLimitsFetched?(snapshot)
         onRefreshOutcome?(providerID, .refreshed, nil, force)
         return .refreshed
     }
@@ -610,6 +631,7 @@ final class WidgetDataStore {
         result.displayMode = meterStyle
         result.resetDisplayMode = resetDisplayMode
         result.alwaysShowPacing = alwaysShowPacing
+        result.plannedPace = plannedPace(for: descriptor, data: result)
         return result
     }
 
@@ -675,7 +697,7 @@ final class WidgetDataStore {
             // Text lines carry provider notices for the local API; no dashboard descriptor consumes
             // them. Numeric widgets use typed progress/values lines and must never parse display text.
             return nil
-        case .values(_, let values, _, let expiriesAt, let unknownModels, let modelBreakdown):
+        case .values(_, let values, _, let resets, let unknownModels, let modelBreakdown):
             // The number is carried raw — no regex re-parse. Presentation (title, icon, selection,
             // trailing word) comes from the descriptor's sample; the live numbers come from the line.
             var data = descriptor.sample
@@ -685,9 +707,7 @@ final class WidgetDataStore {
             // `claude.extra` is `boundedDollars` for its capped `.progress` case but feeds an uncapped
             // `.values` row when there's no monthly cap.
             data.limit = nil
-            // Optional expiry instants (Codex rate-limit-reset credits): surfaced in the row's hover
-            // tooltip (see `expiryTooltip`), with the row re-rendering on the clock tick so they stay live.
-            data.expiriesAt = expiriesAt
+            data.resets = resets
             // Unknown-model names (Cursor spend tiles): drive the label warning triangle whose hover lists
             // the models this period used that the pricing manifest can't price, so the cost is incomplete.
             data.unknownModels = unknownModels
@@ -718,5 +738,4 @@ final class WidgetDataStore {
             return data
         }
     }
-
 }

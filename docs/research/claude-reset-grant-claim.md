@@ -55,7 +55,8 @@ Response: `{ result, reason, resets_left, cleared, weekly_resets_at, cooldown_un
 | `reset` | Limits cleared | Success |
 | `already_used` | This request id already spent the grant | Success |
 | `not_limited` | Nothing to reset; nothing spent | Nothing to reset |
-| `ineligible`; `unavailable` + `no_grant` / `unknown_grant` / `not_next_grant` | Refused; nothing spent | No longer available |
+| `ineligible`; `unavailable` + `no_grant` / `unknown_grant` | Refused; nothing spent | No longer available |
+| `ineligible` or `unavailable` + `not_next_grant` | Another grant goes first; nothing spent | Not next (the reset stays in the popover) |
 | `reset_unconfirmed`, `stamp_indeterminate` | May still be going through | Unconfirmed |
 | `cooldown`; `unavailable` + `paused` / `low_priority_active` | Can't be used right now | Unavailable now (with `cooldown_until`) |
 | `not_authorized`, `no_profile_scope`, `grant_id_required`, anything else, non-2xx | Error | Failed |
@@ -69,7 +70,7 @@ row doesn't show a spent reset for an hour.
 
 ## Verification
 
-1. Mocked tests: `Tests/OpenUsageTests/ClaudeResetClaimTests.swift`.
+1. Mocked tests: `ClaudeResetClaimTests.swift` and `ClaudeResetClaimAPITests.swift` in `Tests/OpenUsageTests/`.
 2. Free live dry run, opt-in with `OPENUSAGE_LIVE_CLAUDE_CLAIM_DRYRUN=1`: sends the real request with
    `grant_id: "openusage-dryrun-probe"`, which matches no grant. Run live on 2026-10-18 against an
    account holding one unspent grant. The server validated `grant_id` and spent nothing:

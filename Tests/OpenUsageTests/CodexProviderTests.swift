@@ -408,18 +408,18 @@ final class CodexUsageMapperTests: XCTestCase {
 
     func testDedicatedEndpointSortsAvailableExpiriesWithExplicitOrMissingStatus() throws {
         let usage = HTTPResponse(statusCode: 200, headers: [:], body: Data("{}".utf8))
-        let expectedExpiries = [
-            OpenUsageISO8601.date(from: "2026-02-20T17:30:00.000Z")!,
-            OpenUsageISO8601.date(from: "2026-02-20T19:00:00.000Z")!
+        let expectedResets = [
+            RateLimitReset(id: "sooner", expiresAt: OpenUsageISO8601.date(from: "2026-02-20T17:30:00.000Z")!, type: .codexCredit),
+            RateLimitReset(id: "later", expiresAt: OpenUsageISO8601.date(from: "2026-02-20T19:00:00.000Z")!, type: .codexCredit)
         ]
 
         for status in ["available", nil] as [String?] {
             let statusField = status.map { "\"status\":\"\($0)\"," } ?? ""
             let resetCredits = HTTPResponse(statusCode: 200, headers: [:], body: Data("""
             {"available_count":2,"credits":[
-              {\(statusField)"expires_at":"2026-02-20T19:00:00.000Z"},
-              {\(statusField)"expires_at":"2026-02-20T17:30:00.000Z"},
-              {"status":"consumed","expires_at":"2026-02-20T16:10:00.000Z"}
+              {"id":"later",\(statusField)"expires_at":"2026-02-20T19:00:00.000Z"},
+              {"id":"sooner",\(statusField)"expires_at":"2026-02-20T17:30:00.000Z"},
+              {"id":"spent","status":"consumed","expires_at":"2026-02-20T16:10:00.000Z"}
             ]}
             """.utf8))
             let mapped = try CodexUsageMapper.mapUsageResponse(
@@ -428,12 +428,50 @@ final class CodexUsageMapperTests: XCTestCase {
                 now: OpenUsageISO8601.date(from: "2026-02-20T16:00:00.000Z")!
             )
 
-            guard case .values(_, let values, _, let expiriesAt, _, _) = mapped.lines.first else {
+            guard case .values(_, let values, _, let resets, _, _) = mapped.lines.first else {
                 return XCTFail("expected reset credits for status \(status ?? "omitted")")
             }
             XCTAssertEqual(values, [MetricValue(number: 2, kind: .count, label: "available")])
-            XCTAssertEqual(expiriesAt, expectedExpiries, status ?? "omitted")
+            XCTAssertEqual(resets, expectedResets, status ?? "omitted")
         }
+    }
+
+    func testCreditsWithoutAnIDKeepTheirDatesInTheRowAndTheLimitsAPI() throws {
+        let resetCredits = HTTPResponse(statusCode: 200, headers: [:], body: Data("""
+        {"available_count":3,"credits":[
+          {"expires_at":"2026-02-22T00:00:00.000Z"},
+          {"id":"named","expires_at":"2026-02-21T00:00:00.000Z"},
+          {"id":"","expires_at":"2026-02-22T00:00:00.000Z"}
+        ]}
+        """.utf8))
+        let mapped = try CodexUsageMapper.mapUsageResponse(
+            HTTPResponse(statusCode: 200, headers: [:], body: Data("{}".utf8)), resetCredits: resetCredits,
+            now: OpenUsageISO8601.date(from: "2026-02-20T16:00:00.000Z")!
+        )
+        guard case .values(_, let values, _, let resets, _, _) = mapped.lines.first else {
+            return XCTFail("expected a resets row")
+        }
+        XCTAssertEqual(values.map(\.number), [3])
+        XCTAssertEqual(resets.map(\.type), [.codexCredit, .unknown, .unknown])
+        XCTAssertEqual(Set(resets.map(\.id)).count, 3)
+
+        let provider = Provider(id: "codex", displayName: "Codex", icon: .providerMark("codex"))
+        let descriptor = WidgetDescriptor.values(
+            id: "codex.rateLimitResets", provider: provider, title: "Resets",
+            metricLabel: "Rate Limit Resets", traySuffix: "resets", showsResetExpiries: true
+        ).exportingLimit("rateLimitResets", kind: .balance, unit: "resets", source: .value(kind: .count))
+        let data = LocalLimitsAPI.encode(providerIDs: ["codex"], state: .init(
+            enabledOrderedIDs: ["codex"], knownIDs: ["codex"],
+            snapshots: ["codex": .make(provider: provider, plan: nil, lines: mapped.lines, refreshedAt: Date())],
+            limitDescriptors: ["codex": [descriptor]]
+        ))
+        let root = try XCTUnwrap(ProviderParse.jsonObject(data))
+        let codex = try XCTUnwrap((root["providers"] as? [String: Any])?["codex"] as? [String: Any])
+        let wire = try XCTUnwrap((codex["resources"] as? [String: Any])?["rateLimitResets"] as? [String: Any])
+        XCTAssertEqual(wire["available"] as? Double, 3)
+        XCTAssertEqual(wire["expiresAt"] as? [String], [
+            "2026-02-21T00:00:00.000Z", "2026-02-22T00:00:00.000Z", "2026-02-22T00:00:00.000Z"
+        ])
     }
 
     func testInvalidDedicatedResponsesFallBackToUsageBodyCount() throws {
@@ -449,11 +487,11 @@ final class CodexUsageMapperTests: XCTestCase {
             let mapped = try CodexUsageMapper.mapUsageResponse(
                 usage, resetCredits: entry.response, now: Date(timeIntervalSince1970: 1_800_000_000)
             )
-            guard case .values(_, let values, _, let expiriesAt, _, _) = mapped.lines.first else {
+            guard case .values(_, let values, _, let resets, _, _) = mapped.lines.first else {
                 return XCTFail("expected reset credits when dedicated response is \(entry.name)")
             }
             XCTAssertEqual(values, [MetricValue(number: 3, kind: .count, label: "available")], entry.name)
-            XCTAssertTrue(expiriesAt.isEmpty, entry.name)
+            XCTAssertTrue(resets.isEmpty, entry.name)
         }
     }
 

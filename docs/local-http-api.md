@@ -12,7 +12,7 @@ The server starts automatically with the app. If the port is already in use, the
 
 Returns a machine-facing envelope for all **enabled** providers. Providers and resources are keyed by
 stable IDs; values are raw scalars with explicit units. This is the preferred route for new integrations
-and the exact format printed by the `openusage` CLI.
+and the format the `openusage` CLI prints, without `pace`.
 
 ### `GET /v1/limits/:id`
 
@@ -24,6 +24,18 @@ providers.
 
 - **200 OK** — limits envelope with every matched provider that has data (an `errors` entry appears
   when a refresh failed; a matched provider with no data yet simply has no entry).
+- **404 Not Found** — the ID names no known provider and no family.
+
+### `GET /v1/history/:id?since=<ISO 8601>`
+
+Returns the [limit history](refreshing.md#limit-history) and the [pace line](pacing.md) of every provider
+the ID names (same matching as `/v1/limits/:id`).
+
+`since` is optional. It defaults to the start of the previous window of the provider's longest limit, and
+goes back 35 days at most. Write a `+` in a time zone as `%2B`, or use `Z`.
+
+- **200 OK** — history envelope. A matched provider with no data yet has no entry.
+- **400 Bad Request** — `since` is empty or not a date.
 - **404 Not Found** — the ID names no known provider and no family.
 
 ### `GET /v1/usage`
@@ -75,12 +87,38 @@ Methods other than `GET`/`OPTIONS` return **405**; unknown routes return **404**
           "remaining": 58,
           "utilization": 0.42,
           "resetsAt": "2026-07-13T06:00:00.000Z",
-          "windowSeconds": 18000
+          "windowSeconds": 18000,
+          "pace": { "value": 13.3, "plain": 13.3, "targetAt": null, "resetId": null }
+        },
+        "weekly": {
+          "kind": "consumption",
+          "unit": "percent",
+          "used": 20,
+          "limit": 100,
+          "remaining": 80,
+          "utilization": 0.2,
+          "resetsAt": "2026-07-17T01:40:00.000Z",
+          "windowSeconds": 604800,
+          "pace": {
+            "value": 60,
+            "plain": 42.9,
+            "targetAt": "2026-07-15T01:40:00.000Z",
+            "resetId": "credit-1"
+          }
         },
         "credits": {
           "kind": "balance",
           "unit": "credits",
           "available": 821
+        },
+        "rateLimitResets": {
+          "kind": "balance",
+          "unit": "resets",
+          "available": 1,
+          "expiresAt": ["2026-07-15T02:10:00.000Z"],
+          "items": [
+            { "id": "credit-1", "expiresAt": "2026-07-15T02:10:00.000Z", "type": "codexCredit" }
+          ]
         }
       }
     }
@@ -104,6 +142,17 @@ the billing currency in lowercase (`usd`, `eur`, …). OpenCode `session`,
 with the anchored reset instant after the first model call starts the rolling window, even while `used`
 is still 0 because OpenCode reports whole percentages.
 
+`pace` appears on each consumption resource with a running window. Just after launch it is absent until the
+app has read its history. Compare it with `used` as a percentage of `limit`:
+
+- `value`: the [pace line](pacing.md) now, in percent. `plain`: the same without planned resets.
+- `targetAt`: when to use the reset planned for this window. It can be in the past, if you didn't use the
+  reset yet. `resetId`: that reset's `id` in `rateLimitResets.items`. Both are `null` when no reset is planned.
+
+`items` lists each reset you hold: its `id`, `expiresAt` and `type` (`weekly`, `fable`, `codexCredit`, or
+`unknown` when OpenUsage doesn't know what it clears). It is absent when there are none, or when the provider
+sent only a count.
+
 ### Public resources
 
 | Provider | Resource keys |
@@ -124,6 +173,35 @@ Charts, colors, subtitles, formatted badges, layout state, and historical spend 
 contract. Codex's combined Credits UI row becomes two scalar resources: `credits` and `creditValue`.
 Antigravity's `argonWeekly` reports the separate Gemini 4 Argon weekly quota when the account exposes
 it. It is omitted when unavailable, including on older endpoints and accounts without that quota.
+
+## History response shape
+
+```jsonc
+{
+  "schema": "openusage.history.v1",
+  "generatedAt": "2026-12-24T04:00:00.000Z",
+  "cards": {
+    "claude": {
+      "since": "2026-12-15T04:00:00.000Z",
+      "records": [
+        { "kind": "point", "at": "…", "cardId": "claude", "resource": "weekly", "used": 30, "limit": 100,
+          "resetsAt": "…", "windowSeconds": 604800, "pace": 63.6, "plain": 28.6 },
+        { "kind": "resets", "at": "…", "cardId": "claude", "items": [{ "id": "…", "expiresAt": "…", "type": "weekly" }] },
+        { "kind": "anchor", "at": "…", "cardId": "claude", "resource": "weekly", "value": 28.6, "used": 21 },
+        { "kind": "resetUsed", "at": "…", "cardId": "claude", "itemId": "…", "resources": ["weekly", "fable"] }
+      ],
+      "lines": {
+        "weekly": [{ "at": "2026-12-22T04:00:00.000Z", "value": 0 }, { "at": "2026-12-25T07:29:00.000Z", "value": 100 }]
+      }
+    }
+  }
+}
+```
+
+`records` are oldest first. A `point` is one reading of a limit, `resets` the resets you hold from then on,
+`resetUsed` a reset you used, and `anchor` a point where the pace line changed course. `lines` holds the
+corners of each limit's pace line, in percent, from the start of this window to the end of the next one.
+Two corners at the same time are a drop. A limit without a running window has no line.
 
 ## Legacy usage response shape
 
@@ -182,13 +260,13 @@ The in-app model breakdown shown when hovering spend rows is not included in thi
 { "error": "provider_not_found" }
 ```
 
-Codes: `provider_not_found`, `not_found`, `method_not_allowed`, `server_busy`.
+Codes: `provider_not_found`, `not_found`, `invalid_since`, `method_not_allowed`, `server_busy`.
 
 ## CORS and privacy
 
 All responses include permissive CORS headers (`Access-Control-Allow-Origin: *`, methods `GET, OPTIONS`). `OPTIONS` requests return **204** for preflight.
 
-The server only listens on the loopback interface (`127.0.0.1`), so it is not reachable from other machines on your network. Because the CORS header is permissive, though, a web page open in your browser can read your usage snapshots from this API while the app is running. The data exposed is the same usage numbers shown in the menu bar — no credentials or tokens are ever served. This matches the original app's behavior so existing integrations keep working.
+The server only listens on the loopback interface (`127.0.0.1`), so it is not reachable from other machines on your network. Because the CORS header is permissive, though, a web page open in your browser can read your usage snapshots and limit history from this API while the app is running. The data exposed is your usage numbers and the resets you hold — no credentials or tokens are ever served. This matches the original app's behavior so existing integrations keep working.
 
 ## Caching behavior
 

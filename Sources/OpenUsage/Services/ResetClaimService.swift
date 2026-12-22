@@ -11,22 +11,33 @@ enum ResetClaimOutcome: Equatable, Sendable {
     case unconfirmed
     /// A reset exists but can't be used right now, e.g. a cooldown (Claude only).
     case unavailableNow(until: Date?)
+    /// Another reset comes before the picked one, so nothing was spent (Claude only).
+    case notNext
     case failed
+}
+
+/// A reset that a claim spent, for the usage history.
+struct SpentReset: Equatable, Sendable {
+    var itemID: String
+    /// The weekly limits the provider says it cleared. Empty when the provider doesn't say.
+    var resources: [String]
+    /// When the request that spent it was first sent.
+    var sentAt: Date
 }
 
 /// Claims one rate-limit reset from the resets popover. Never throws: every failure is logged and
 /// collapsed to an outcome.
 @MainActor
 protocol ResetClaimService: AnyObject, Sendable {
-    /// `false` renders the timeline read-only (no "Use").
-    var isClaimable: Bool { get }
+    /// Whether a claim would spend this exact reset. `false` shows it without "Use".
+    func canClaim(_ reset: RateLimitReset) -> Bool
     /// Replaces the confirm card's default explanation line.
     var confirmDetail: String? { get }
-    func claim(creditExpiringAt expiry: Date, redeemRequestID: String) async -> ResetClaimOutcome
+    func claim(_ reset: RateLimitReset, redeemRequestID: String) async -> ResetClaimOutcome
 }
 
 extension ResetClaimService {
-    var isClaimable: Bool { true }
+    func canClaim(_ reset: RateLimitReset) -> Bool { true }
     var confirmDetail: String? { nil }
 }
 

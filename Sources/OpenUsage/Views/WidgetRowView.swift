@@ -2,9 +2,8 @@ import SwiftUI
 
 /// One metric as a row inside a provider's grouped list container. The provider icon is drawn once in the
 /// section header (not per row), so a row shows only the metric. Two layouts:
-/// - **Bounded** (`limit != nil`, meter row): a label line (right-aligned flame + run-out time when
-///   projected to run out before reset, or "~3% spare" when cutting it close), then a full-width
-///   capsule meter (color = pace verdict; in the amber state a tick splits the projected spare
+/// - **Bounded** (`limit != nil`, meter row): a label line (with the right-aligned `WidgetRowPaceText`),
+///   then a full-width capsule meter (color = pace verdict; in the amber state a tick splits the projected spare
 ///   cushion off the bar; hovering shows the verdict), then a primary text row ("50% left" ⟷ "Resets in 4d 17h").
 ///   Mirrors the original OpenUsage card.
 /// - **Unbounded** (`limit == nil`, text-only row): **no bar**. Label on the left, a single right-aligned
@@ -19,6 +18,8 @@ struct WidgetRowView: View {
     /// Flips the global Used/Left meter style — the headline's counterpart to the reset toggle.
     /// Same supply rules as `onToggleResetDisplay`.
     var onToggleMeterStyle: (() -> Void)?
+    /// Reads the graph behind the pace text when its popover opens. Same supply rules as `onToggleResetDisplay`.
+    var paceHistory: (() -> PaceHistoryGraph?)?
     /// True when this text-only row sits directly under another text-only row. Rows don't know
     /// their neighbors — the list supplies it — and both densities use it to pull consecutive
     /// one-liners into a single cluster (Compact a step harder).
@@ -52,7 +53,7 @@ struct WidgetRowView: View {
         // original app uses — instead of waiting for the next data refresh. TimelineView only schedules
         // ticks while the popover is actually visible. Rows without a reset date are static.
         Group {
-            if data.resetsAt != nil || !data.expiriesAt.isEmpty {
+            if data.resetsAt != nil || !data.resets.isEmpty {
                 TimelineView(.periodic(from: .now, by: 30)) { _ in
                     rowContent
                 }
@@ -106,98 +107,16 @@ struct WidgetRowView: View {
         }
     }
 
-    /// Label with the pace warning right-aligned on the same line — one slot, escalating with the
-    /// `MeterState`. Spent: a flame + "Limit reached",
-    /// the terminal state that outranks any pace projection. Running out: a flame + projected
-    /// run-out time, read as "Limit in 3h 45m" ⟷ "Limit today at 11:49 PM" (following the global
-    /// countdown/exact mode) — clicking the time flips the global mode like the reset label. Close
-    /// to limit: a quiet "~3% spare" — the cushion projected at reset. Healthy / level / no-data:
-    /// nothing unless "always show pacing" surfaces projection on blue. Only the flame carries
-    /// flame carries the severity color — tint on glass is reserved for the symbol while copy
-    /// stays secondary like the row's other supporting text; the bar below carries the color.
-    /// Hovering shows the pace projection at reset. The warning gets the space; the title truncates.
+    /// Label with the pace text right-aligned on the same line. The pace text gets the space; the title truncates.
     private func boundedLabelRow(_ state: WidgetData.MeterState) -> some View {
         HStack(spacing: 6) {
             Text(data.title)
                 .font(labelFont)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-            warning(state)
-        }
-    }
-
-    /// The single escalating warning slot, switching exhaustively over the state so the copy can
-    /// never contradict the bar. The flame cases share one builder; the amber and (always-show-pacing)
-    /// blue cases are plain text.
-    @ViewBuilder
-    private func warning(_ state: WidgetData.MeterState) -> some View {
-        switch state {
-        case .spent:
-            flameWarning(text: "Limit reached", state: state, accessibility: "Limit reached")
-        case .runningOut(let eta, _):
-            // `eta == nil` is the float-edge case: the flame stands alone (the projection lives in
-            // the tooltip), rather than printing a misleading time. A shown time reads "Limit in 3h
-            // 45m" (or the exact "Limit today at …"), carrying its own verb and following the global
-            // countdown/exact mode, so — exactly like the reset label — clicking it flips that mode
-            // (lifted reorder previews pass no toggle and render it inert).
-            flameWarning(text: eta, state: state,
-                         accessibility: eta ?? "Will reach limit",
-                         action: eta == nil ? nil : onToggleResetDisplay)
-        case .closeToLimit(let spare, _):
-            Spacer(minLength: 8)
-            Text(spare)
-                .font(supportingFont)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .hoverTooltip(state.tooltip)
-        case .healthy where data.alwaysShowPacing:
-            // "Always show pacing" surfaces the projection on the otherwise-silent on-track row: the
-            // same quiet secondary note as the amber case, but the cushion ("~33% left at reset")
-            // rather than the spare. No flame (blue isn't a warning) and no hover tooltip — the copy
-            // already *is* the projection the amber case hides in its tooltip.
-            if let projection = state.tooltip {
-                Spacer(minLength: 8)
-                Text(projection)
-                    .font(supportingFont)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-        case .noData, .healthy, .level:
-            EmptyView()
-        }
-    }
-
-    /// Flame icon + optional label text, carrying the state's projection tooltip — shared by the
-    /// spent and running-out cases. Only the flame is severity-tinted; the copy stays secondary
-    /// (tint on glass is reserved for the symbol). An optional `action` wraps the warning in a
-    /// plain button (the run-out time's countdown/exact toggle).
-    @ViewBuilder
-    private func flameWarning(text: String?, state: WidgetData.MeterState,
-                              accessibility: String, action: (() -> Void)? = nil) -> some View {
-        Spacer(minLength: 8)
-        let label = HStack(spacing: 3) {
-            Image(systemName: "flame.fill")
-                .font(.system(size: density.supportingPointSize - 1))
-                .foregroundStyle(severityColor(state.severity))
-                .accessibilityHidden(true) // the warning text alongside carries the message
-            if let text {
-                Text(text)
-                    .font(supportingFont)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-        }
-        .foregroundStyle(.secondary)
-        .hoverTooltip(state.tooltip)
-        .accessibilityLabel(accessibility)
-
-        if let action {
-            Button(action: action) { label }
-                .buttonStyle(.plain)
-        } else {
-            label
+            WidgetRowPaceText(
+                data: data, state: state, history: paceHistory, onToggleResetDisplay: onToggleResetDisplay
+            )
         }
     }
 
@@ -268,7 +187,7 @@ struct WidgetRowView: View {
             // popover pinned: the claim's own forced refresh is what changes the credits, and dismissing
             // on it would close the popover before the claim's result banner ever renders. The pinned
             // popover re-renders from the new data instead (the detail view reconciles its own state).
-            .onChange(of: data.expiriesAt) { _, _ in
+            .onChange(of: data.resets) { _, _ in
                 if !modelHover.isPinned { modelHover.dismiss() }
             }
             .onDisappear { modelHover.dismiss() }
@@ -287,7 +206,7 @@ struct WidgetRowView: View {
     /// Whether the value column reveals a hover popover: the model breakdown on spend rows, or the
     /// resets timeline on the Codex rate-limit-resets row. One `modelHover` coordinator drives both — a
     /// row is only ever one kind — so lighting the value and anchoring the popover share the spend
-    /// row's machinery. The resets row qualifies even at "0 available" (empty `expiriesAt`), so its
+    /// row's machinery. The resets row qualifies even at "0 available" (empty `resets`), so its
     /// empty-state popover stays reachable — but only with real data: a "No data" tile must not open a
     /// popover that reads as "zero credits" (`hasModelBreakdown` already carries its own `hasData`).
     private var hasHoverPopover: Bool {
@@ -371,15 +290,16 @@ struct WidgetRowView: View {
                     }
                 } else if data.showsResetExpiries {
                     RateLimitResetsDetail(
-                        count: data.resetCreditCount, expiries: data.expiriesAt,
+                        count: data.resetCreditCount, resets: data.resets,
                         onHoverChange: { inside in modelHover.detailHover(inside) },
                         onPinChange: { pinned in modelHover.setPinned(pinned) },
-                        // Rows without a claimable service (previews, share renders, a Claude account
-                        // with no next grant) show the read-only timeline.
-                        claim: resetClaim.flatMap { service in
-                            service.isClaimable ? { expiry, redeemRequestID in
-                                await service.claim(creditExpiringAt: expiry, redeemRequestID: redeemRequestID)
-                            } : nil
+                        // Rows without a claim service (previews, share renders) show the read-only
+                        // timeline.
+                        canClaim: { reset in resetClaim?.canClaim(reset) ?? false },
+                        claim: resetClaim.map { service in
+                            { reset, redeemRequestID in
+                                await service.claim(reset, redeemRequestID: redeemRequestID)
+                            }
                         },
                         confirmDetail: resetClaim?.confirmDetail
                     )
@@ -391,7 +311,7 @@ struct WidgetRowView: View {
     /// Small blue/yellow/red status dot shown just before the value when the row carries reset-credit
     /// expiries — colored by the soonest expiry. The per-credit detail (which credits, expiring when)
     /// lives in the resets popover the value column now reveals on hover, so the dot carries no tooltip
-    /// of its own. Renders nothing when no credit is available (an empty `expiriesAt`).
+    /// of its own. Renders nothing when no credit is available (an empty `resets`).
     @ViewBuilder
     private var expiryStatusDot: some View {
         if let severity = data.expirySeverity() {
@@ -447,7 +367,7 @@ struct WidgetRowView: View {
     /// Empty + colorless without data. A thin tick marks the even-pace line — where usage would sit
     /// if it burned evenly across the reset window — on yellow and red bars always, and on blue when
     /// "always show pacing" is on. The tick rides in an overlay so it pokes out top and bottom without
-    /// changing the bar's height. Hovering shows the pace projection (`MeterState.tooltip`).
+    /// changing the bar's height. Hovering shows the pace projection (`projectionNote`).
     private func meter(_ state: WidgetData.MeterState) -> some View {
         let tick = data.paceTick(for: state)
         return GeometryReader { proxy in
@@ -474,7 +394,7 @@ struct WidgetRowView: View {
         .frame(height: density.meterHeight)
         .animation(Motion.spring, value: data.fraction)
         .accessibilityHidden(true)
-        .hoverTooltip(state.tooltip)
+        .hoverTooltip(data.projectionNote(for: state))
     }
 
     private static let paceTickWidth: CGFloat = 2

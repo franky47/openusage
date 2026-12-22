@@ -341,7 +341,7 @@ final class WidgetDataStoreTests: XCTestCase {
         let data = store.data(for: descriptor)
         XCTAssertTrue(data.showsResetExpiries)
         XCTAssertTrue(data.hasData)
-        XCTAssertTrue(data.expiriesAt.isEmpty)
+        XCTAssertTrue(data.resets.isEmpty)
         XCTAssertNil(data.expirySeverity())          // no dot at zero
         XCTAssertEqual(data.unboundedDetail, "0 available")
     }

@@ -4,19 +4,22 @@ extension ClaudeProvider {
     /// Spends the next reset grant (`next_grant_id` from the hourly reset-grants check). Lives on the
     /// provider so credential selection can't drift from `refresh()`. Never throws: every failure is
     /// logged and collapsed to an outcome. See docs/research/claude-reset-grant-claim.md.
-    func claimResetGrant(redeemRequestID: String) async -> ResetClaimOutcome {
+    func claimResetGrant(
+        redeemRequestID: String, onResetUsed: (SpentReset) -> Void = { _ in }
+    ) async -> ResetClaimOutcome {
         let tag = LogTag.plugin("claude")
         // Read the grant and the login that saw it together, before any await: a refresh for another
         // login could replace the check mid-claim and pair this grant with that login.
-        guard let check = resetGrantsCheck, let grantID = check.status?.claimableGrantID else {
+        guard let check = resetGrantsCheck, let grantID = check.status?.claimableGrantID,
+              let pickedID = check.status?.claimableResetID
+        else {
             AppLog.warn(tag, "reset claim: no claimable grant in the last reset-grants check")
             return .noCredit
         }
-        // A claim whose answer never arrived may have landed. Retrying it under its original request id
+        // A claim without a clear answer may have landed. Retrying it under its original request id
         // lets Anthropic answer `already_used` instead of spending another reset from the same grant.
-        let requestID = unsettledResetClaim?.grantID == grantID
-            ? unsettledResetClaim?.requestID ?? redeemRequestID
-            : redeemRequestID
+        let unsettled = unsettledResetClaims[pickedID]
+        let requestID = unsettled?.requestID ?? redeemRequestID
         guard Self.matches(grantID, Self.grantIDPattern), Self.matches(requestID, Self.requestIDPattern) else {
             AppLog.error(tag, "reset claim: refusing a malformed grant id or request id")
             return .failed
@@ -36,6 +39,8 @@ extension ClaudeProvider {
             return .failed
         }
 
+        let sentAt = now()
+        let firstSentAt = unsettled?.firstSentAt ?? sentAt
         let response: HTTPResponse
         do {
             response = try await usageClient.claimResetGrant(
@@ -44,29 +49,38 @@ extension ClaudeProvider {
             )
         } catch {
             AppLog.error(tag, "reset claim: request failed: \(error.localizedDescription)")
-            unsettledResetClaim = (grantID, requestID)
+            unsettledResetClaims[pickedID] = (requestID, firstSentAt)
             return .failed
         }
-        // Only a readable answer settles the request id. A server error or unreadable body leaves it
-        // unknown whether the reset was spent, and a 401/403/429 refused this attempt without saying
-        // whether an earlier one under the same id landed, so the id is kept for the next retry.
-        let settled = (200..<300).contains(response.statusCode) && ProviderParse.jsonObject(response.body)?["result"] != nil
-        if settled {
-            unsettledResetClaim = nil
-        } else if response.statusCode >= 500 || (200..<300).contains(response.statusCode) {
-            unsettledResetClaim = (grantID, requestID)
-        }
         let outcome = Self.resetClaimOutcome(from: response)
+        // Only `reset` and `already_used` settle the request id. A server error, an unreadable body or an
+        // unconfirmed answer leaves it unknown whether the reset was spent. Any other refusal says nothing
+        // about an earlier attempt under the same id, so an id kept for a retry stays.
+        let unreadable = (200..<300).contains(response.statusCode)
+            && ProviderParse.jsonObject(response.body)?["result"] == nil
+        if outcome == .success {
+            unsettledResetClaims[pickedID] = nil
+        } else if outcome == .unconfirmed || response.statusCode >= 500 || unreadable {
+            unsettledResetClaims[pickedID] = (requestID, firstSentAt)
+        }
         let preview = LogRedaction.bodyPreview(String(decoding: response.body, as: UTF8.self), limit: 500)
         if outcome == .success {
             AppLog.info(tag, "reset claim: \(response.statusCode) \(preview)")
         } else {
             AppLog.error(tag, "reset claim: \(outcome) (\(response.statusCode)): \(preview)")
         }
+        if outcome == .success, let body = ProviderParse.jsonObject(response.body),
+           let grant = check.status?.grants.first(where: { $0.id == grantID }),
+           let itemID = grant.usedResetID(resetsLeft: ProviderParse.number(body["resets_left"])) {
+            onResetUsed(SpentReset(
+                itemID: itemID, resources: Self.weeklyResources(cleared: body["cleared"] as? [String] ?? []),
+                sentAt: body["result"] as? String == "already_used" ? firstSentAt : sentAt
+            ))
+        }
         switch outcome {
         case .success, .unconfirmed:
             forgetUsageAfterResetClaim()
-        case .noCredit:
+        case .noCredit, .notNext:
             forgetGrantsAfterResetClaim()
         case .nothingToReset, .unavailableNow, .failed:
             break
@@ -149,16 +163,24 @@ extension ClaudeProvider {
             switch code {
             case "reset", "already_used": .success
             case "not_limited": .nothingToReset
-            case "ineligible", "no_grant", "unknown_grant", "not_next_grant": .noCredit
+            case "ineligible", "no_grant", "unknown_grant": .noCredit
             case "reset_unconfirmed", "stamp_indeterminate": .unconfirmed
             case "cooldown", "paused", "low_priority_active": .unavailableNow(until: cooldownUntil)
             default: nil
             }
         }
+        let reason = body["reason"] as? String
+        if reason == "not_next_grant" { return .notNext }
         if result == "unavailable" {
-            return (body["reason"] as? String).flatMap(outcome) ?? .failed
+            return reason.flatMap(outcome) ?? .failed
         }
         return outcome(result) ?? .failed
+    }
+
+    /// A weekly reset clears Fable too, and a Fable reset gives back what Fable used on weekly.
+    /// Any other claim names nothing, and the usage history takes the limits that drop after it.
+    static func weeklyResources(cleared: [String]) -> [String] {
+        cleared.contains("seven_day") || cleared.contains("seven_day_overage_included") ? ["weekly", "fable"] : []
     }
 
     private static let grantIDPattern = "^[a-z0-9_-]{1,40}$"
@@ -174,19 +196,33 @@ extension ClaudeProvider {
 @MainActor
 final class ClaudeResetClaimService: ResetClaimService {
     private let provider: ClaudeProvider
+    private let onResetUsed: (SpentReset) -> Void
     private let refreshAfterClaim: () async -> Void
 
-    init(provider: ClaudeProvider, refreshAfterClaim: @escaping () async -> Void = {}) {
+    init(
+        provider: ClaudeProvider,
+        onResetUsed: @escaping (SpentReset) -> Void = { _ in },
+        refreshAfterClaim: @escaping () async -> Void = {}
+    ) {
         self.provider = provider
+        self.onResetUsed = onResetUsed
         self.refreshAfterClaim = refreshAfterClaim
     }
 
-    var isClaimable: Bool { provider.resetGrantsCheck?.status?.claimableGrantID != nil }
+    func canClaim(_ reset: RateLimitReset) -> Bool {
+        provider.resetGrantsCheck?.status?.claimableResetID == reset.id
+    }
+
     var confirmDetail: String? { provider.resetGrantsCheck?.status?.confirmDetail }
 
-    /// Claude always spends `next_grant_id`, so the picked node's expiry is ignored.
-    func claim(creditExpiringAt expiry: Date, redeemRequestID: String) async -> ResetClaimOutcome {
-        let outcome = await provider.claimResetGrant(redeemRequestID: redeemRequestID)
+    /// Claude always spends `next_grant_id`, so a pick that is no longer the next one sends nothing.
+    func claim(_ reset: RateLimitReset, redeemRequestID: String) async -> ResetClaimOutcome {
+        guard canClaim(reset) else {
+            AppLog.warn(LogTag.plugin("claude"), "reset claim: the picked reset is not the next one")
+            await refreshAfterClaim()
+            return .notNext
+        }
+        let outcome = await provider.claimResetGrant(redeemRequestID: redeemRequestID, onResetUsed: onResetUsed)
         if outcome != .failed { await refreshAfterClaim() }
         return outcome
     }

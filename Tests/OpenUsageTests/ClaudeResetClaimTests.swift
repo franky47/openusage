@@ -1,115 +1,206 @@
 import XCTest
 @testable import OpenUsage
 
-/// Claiming a Claude reset grant: request shape, outcome decoding, and the provider's full flow, all
-/// through a stub HTTP client. The real endpoint is never touched (see the env-gated dry run below).
+/// Claiming a Claude reset grant: the provider's full flow, through a stub HTTP client.
 @MainActor
 final class ClaudeResetClaimTests: XCTestCase {
     private nonisolated static let start = OpenUsageISO8601.date(from: "2026-10-18T12:00:00.000Z")!
-    private nonisolated static let orgUUID = "6a9f1c2e-1b4d-4c3a-9e8f-0123456789ab"
-    private nonisolated static let requestID = "11111111-2222-3333-4444-555555555555"
+    nonisolated static let orgUUID = "6a9f1c2e-1b4d-4c3a-9e8f-0123456789ab"
+    nonisolated static let requestID = "11111111-2222-3333-4444-555555555555"
     private nonisolated static let fileCredentials =
         #"{"claudeAiOauth":{"accessToken":"token-a","refreshToken":"refresh-a","expiresAt":4102444800000,"subscriptionType":"max","scopes":["user:profile"]}}"#
-    private nonisolated static let config = ClaudeOAuthConfig(
-        usageURL: URL(string: "https://api.anthropic.com/api/oauth/usage")!,
-        refreshURL: URL(string: "https://platform.claude.com/v1/oauth/token")!,
-        clientID: "client"
-    )
-    private nonisolated static let grantsBlock = """
+    nonisolated static let grantsBlock = """
         {"eligible":true,"at_limit":false,"grants":[{"id":"opus55-launch-promax-20260921","resets_left":1,
         "ends_at":"2026-10-22T16:00:00+00:00","clears":["five_hour","seven_day"],"paused":false,"usable_now":true,
         "use_requires_limit":false}],"next_grant_id":"opus55-launch-promax-20260921"}
         """
 
-    // MARK: - Request shape
-
-    func testClaimRequestMatchesClaudeCode() async throws {
-        let http = FakeHTTPClient(response: HTTPResponse(statusCode: 200, headers: [:], body: Data("{}".utf8)))
-        _ = try await ClaudeUsageClient(httpClient: http).claimResetGrant(
-            accessToken: "token-a", organizationUUID: Self.orgUUID,
-            grantID: "opus55-launch-promax-20260921", requestID: Self.requestID, config: Self.config
-        )
-
-        let request = try XCTUnwrap(http.requests.first)
-        XCTAssertEqual(request.method, "POST")
-        XCTAssertEqual(request.url.absoluteString, "https://api.anthropic.com/api/organizations/\(Self.orgUUID)/reset_rate_limits")
-        XCTAssertEqual(request.timeout, 25)
-        XCTAssertEqual(request.headers["Authorization"], "Bearer token-a")
-        XCTAssertEqual(request.headers["anthropic-beta"], "oauth-2025-04-20")
-        XCTAssertEqual(request.headers["Content-Type"], "application/json")
-        XCTAssertEqual(request.headers["User-Agent"], "claude-cli/2.1.294 (external, cli)")
-        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.body)) as? [String: String])
-        XCTAssertEqual(payload, [
-            "program": "cedar_ember", "grant_id": "opus55-launch-promax-20260921", "request_id": Self.requestID
-        ])
-    }
-
-    // MARK: - Outcome decoding
-
-    func testOutcomeTable() {
-        func outcome(_ json: String, status: Int = 200) -> ResetClaimOutcome {
-            ClaudeProvider.resetClaimOutcome(from: HTTPResponse(statusCode: status, headers: [:], body: Data(json.utf8)))
-        }
-        let cooldown = OpenUsageISO8601.date(from: "2026-10-18T13:00:00Z")!
-        XCTAssertEqual(outcome(#"{"result":"reset","resets_left":0,"cleared":["five_hour","seven_day"]}"#), .success)
-        XCTAssertEqual(outcome(#"{"result":"already_used"}"#), .success)
-        XCTAssertEqual(outcome(#"{"result":"not_limited"}"#), .nothingToReset)
-        XCTAssertEqual(outcome(#"{"result":"ineligible","reason":"tier"}"#), .noCredit)
-        for reason in ["no_grant", "unknown_grant", "not_next_grant"] {
-            XCTAssertEqual(outcome(#"{"result":"unavailable","reason":"\#(reason)"}"#), .noCredit, reason)
-        }
-        XCTAssertEqual(outcome(#"{"result":"reset_unconfirmed"}"#), .unconfirmed)
-        XCTAssertEqual(outcome(#"{"result":"unavailable","reason":"stamp_indeterminate"}"#), .unconfirmed)
-        XCTAssertEqual(outcome(#"{"result":"cooldown","cooldown_until":"2026-10-18T13:00:00Z"}"#), .unavailableNow(until: cooldown))
-        XCTAssertEqual(outcome(#"{"result":"unavailable","reason":"paused"}"#), .unavailableNow(until: nil))
-        XCTAssertEqual(outcome(#"{"result":"unavailable","reason":"low_priority_active"}"#), .unavailableNow(until: nil))
-        XCTAssertEqual(outcome(#"{"result":"unavailable","reason":"not_authorized"}"#), .failed)
-        XCTAssertEqual(outcome(#"{"result":"something_new"}"#), .failed)
-        XCTAssertEqual(outcome("not json"), .failed)
-        XCTAssertEqual(outcome(#"{"result":"reset"}"#, status: 429), .failed)
-        XCTAssertEqual(outcome(#"{"result":"reset"}"#, status: 500), .failed)
-    }
-
-    // MARK: - Status parse
-
-    func testStatusParseRejectsBlockWithMalformedGrant() {
-        XCTAssertNil(ClaudeResetGrantStatus.parse(["eligible": true, "grants": [["resets_left": 1]]]))
-        XCTAssertNil(ClaudeResetGrantStatus.parse(["eligible": true, "grants": [["id": "g"]]]))
-        XCTAssertNil(ClaudeResetGrantStatus.parse(["eligible": true, "grants": ["g"]]))
-        XCTAssertNotNil(ClaudeResetGrantStatus.parse(["eligible": true, "grants": [["id": "g", "resets_left": 1]]]))
-    }
-
-    func testClaimableGrantAndConfirmCopy() throws {
-        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Self.grantsBlock.utf8)) as? [String: Any])
-        let status = try XCTUnwrap(ClaudeResetGrantStatus.parse(body))
-        XCTAssertEqual(status.claimableGrantID, "opus55-launch-promax-20260921")
-        XCTAssertEqual(status.confirmDetail, "Refills your session and weekly limits now. This can't be undone.")
-
-        var ineligible = status
-        ineligible.eligible = false
-        XCTAssertNil(ineligible.claimableGrantID)
-        var noNext = status
-        noNext.nextGrantID = nil
-        XCTAssertNil(noNext.claimableGrantID)
-    }
-
-    // MARK: - Provider flow
+    private nonisolated static let nextReset = RateLimitReset(
+        id: "opus55-launch-promax-20260921#1",
+        expiresAt: OpenUsageISO8601.date(from: "2026-10-22T16:00:00Z")!, type: .weekly
+    )
 
     func testClaimSpendsNextGrantThenRereadsGrants() async throws {
         let http = makeHTTP(claim: { _ in Self.json(#"{"result":"reset","resets_left":0}"#) })
         let provider = makeProvider(http: http)
         _ = await provider.refresh()
         let service = ClaudeResetClaimService(provider: provider)
-        XCTAssertTrue(service.isClaimable)
+        XCTAssertTrue(service.canClaim(Self.nextReset))
 
-        let outcome = await service.claim(creditExpiringAt: Self.start, redeemRequestID: Self.requestID)
+        let outcome = await service.claim(Self.nextReset, redeemRequestID: Self.requestID)
 
         XCTAssertEqual(outcome, .success)
         let claims = http.requests.filter { $0.method == "POST" && $0.url.path.hasSuffix("/reset_rate_limits") }
         XCTAssertEqual(claims.map(\.url.path), ["/api/organizations/\(Self.orgUUID)/reset_rate_limits"])
         XCTAssertEqual(try requestID(claims[0]), Self.requestID)
         XCTAssertNil(provider.resetGrantsCheck)
-        XCTAssertFalse(service.isClaimable)
+        XCTAssertFalse(service.canClaim(Self.nextReset))
+    }
+
+    /// Regression: every node offered Use, but a claim always spends Anthropic's next grant.
+    func testUseIsOfferedOnlyOnTheFirstResetOfTheNextGrant() async throws {
+        let grants = """
+            {"eligible":true,"grants":[
+              {"id":"other","resets_total":1,"resets_left":1,"ends_at":"2026-10-20T00:00:00Z","clears":["seven_day"]},
+              {"id":"next","resets_total":2,"resets_left":2,"ends_at":"2026-10-22T00:00:00Z","clears":["seven_day"]}
+            ],"next_grant_id":"next"}
+            """
+        let http = makeHTTP(grants: grants, claim: { _ in Self.json(#"{"result":"reset","resets_left":1}"#) })
+        let provider = makeProvider(http: http)
+        let snapshot = await provider.refresh()
+        XCTAssertFalse(snapshot.limitsAreHeld)
+        guard case .values(_, _, _, let resets, _, _) = snapshot.line(label: "Rate Limit Resets") else {
+            return XCTFail("expected a resets row")
+        }
+        let service = ClaudeResetClaimService(provider: provider)
+
+        XCTAssertEqual(resets.map(\.id), ["other#1", "next#1", "next#2"])
+        XCTAssertEqual(resets.filter(service.canClaim).map(\.id), ["next#1"])
+
+        let refused = await service.claim(resets[0], redeemRequestID: Self.requestID)
+        XCTAssertEqual(refused, .notNext, "the reset is still held, so the popover must keep it")
+        XCTAssertFalse(http.requests.contains { $0.url.path.hasSuffix("/reset_rate_limits") })
+    }
+
+    func testOnlyASuccessfulClaimIsReportedAsUsedAndBeforeTheRefresh() async {
+        for (answer, expected) in [
+            (#"{"result":"reset"}"#, ["used \(Self.nextReset.id)", "refresh"]),
+            (#"{"result":"not_limited"}"#, ["refresh"])
+        ] {
+            let provider = makeProvider(http: makeHTTP(claim: { _ in Self.json(answer) }))
+            _ = await provider.refresh()
+            var events: [String] = []
+            let service = ClaudeResetClaimService(
+                provider: provider,
+                onResetUsed: { events.append("used \($0.itemID)") },
+                refreshAfterClaim: { events.append("refresh") }
+            )
+            _ = await service.claim(Self.nextReset, redeemRequestID: Self.requestID)
+            XCTAssertEqual(events, expected)
+        }
+    }
+
+    func testAClaimReportsTheUseThatLandedAndTheLimitsItCleared() async {
+        let grants = """
+            {"eligible":true,"grants":[
+              {"id":"next","resets_total":2,"resets_left":2,"ends_at":"2026-10-22T00:00:00Z","clears":["seven_day"]}
+            ],"next_grant_id":"next"}
+            """
+        let cases: [(answer: String, itemID: String, resources: [String])] = [
+            (#"{"result":"reset","resets_left":1,"cleared":["five_hour","seven_day","seven_day_overage_included"]}"#,
+             "next#1", ["weekly", "fable"]),
+            (#"{"result":"reset","resets_left":1,"cleared":["seven_day"]}"#, "next#1", ["weekly", "fable"]),
+            (#"{"result":"reset","resets_left":0,"cleared":["seven_day_overage_included"]}"#, "next#2", ["weekly", "fable"]),
+            (#"{"result":"reset","resets_left":null,"cleared":["five_hour","new_name"]}"#, "next#1", []),
+            (#"{"result":"reset","resets_left":7}"#, "next#1", [])
+        ]
+        for (answer, itemID, resources) in cases {
+            let provider = makeProvider(http: makeHTTP(grants: grants, claim: { _ in Self.json(answer) }))
+            _ = await provider.refresh()
+            var used: [SpentReset] = []
+            let service = ClaudeResetClaimService(provider: provider, onResetUsed: { used.append($0) })
+            let picked = RateLimitReset(id: "next#1", expiresAt: Self.nextReset.expiresAt, type: .weekly)
+            _ = await service.claim(picked, redeemRequestID: Self.requestID)
+            XCTAssertEqual(used, [SpentReset(itemID: itemID, resources: resources, sentAt: Self.start)], answer)
+        }
+    }
+
+    func testALostClaimIsReportedWithItsFirstSendTimeOnlyWhenItHadLanded() async {
+        for (answer, expected) in [("already_used", Self.start), ("reset", Self.start.addingTimeInterval(600))] {
+            let serverDown = RateLimitSwitch()
+            serverDown.on = true
+            let clock = TestClock(Self.start)
+            let provider = makeProvider(http: makeHTTP(claim: { _ in
+                serverDown.on
+                    ? HTTPResponse(statusCode: 502, headers: [:], body: Data())
+                    : Self.json(#"{"result":"\#(answer)"}"#)
+            }), clock: clock)
+            _ = await provider.refresh()
+            var used: [SpentReset] = []
+            let service = ClaudeResetClaimService(provider: provider, onResetUsed: { used.append($0) })
+
+            _ = await service.claim(Self.nextReset, redeemRequestID: Self.requestID)
+            XCTAssertEqual(used, [])
+            clock.set(Self.start.addingTimeInterval(600))
+            serverDown.on = false
+            _ = await service.claim(Self.nextReset, redeemRequestID: Self.requestID)
+            XCTAssertEqual(used.map(\.sentAt), [expected], answer)
+        }
+    }
+
+    func testAnUnsettledClaimKeepsItsFirstSendTimeUntilItIsAnswered() async throws {
+        for unsettledAnswers in [
+            [#"{"result":"reset_unconfirmed"}"#],
+            [#"{"result":"unavailable","reason":"stamp_indeterminate"}"#],
+            [#"{"result":"reset_unconfirmed"}"#, #"{"result":"cooldown"}"#]
+        ] {
+            let answers = AnswerQueue(unsettledAnswers + [#"{"result":"already_used"}"#])
+            let clock = TestClock(Self.start)
+            let http = makeHTTP(claim: { _ in Self.json(answers.next()) })
+            let provider = makeProvider(http: http, clock: clock)
+            _ = await provider.refresh()
+            var used: [SpentReset] = []
+            let service = ClaudeResetClaimService(
+                provider: provider, onResetUsed: { used.append($0) },
+                refreshAfterClaim: { _ = await provider.refresh() }
+            )
+
+            for index in unsettledAnswers.indices {
+                _ = await service.claim(Self.nextReset, redeemRequestID: "confirm-\(index)")
+                clock.set(clock.now.addingTimeInterval(600))
+            }
+            XCTAssertEqual(used, [])
+            let outcome = await service.claim(Self.nextReset, redeemRequestID: "last-confirm")
+
+            XCTAssertEqual(outcome, .success)
+            XCTAssertEqual(used.map(\.sentAt), [Self.start], "\(unsettledAnswers)")
+            XCTAssertEqual(Set(try claims(http).map(requestID)), ["confirm-0"])
+        }
+    }
+
+    func testTheNextResetOfAGrantDoesNotReuseALostClaimsRequestID() async throws {
+        let landed = RateLimitSwitch()
+        let http = makeHTTP(grants: Self.twoUseGrant(left: landed.on ? 1 : 2), claim: { _ in
+            if landed.on { return Self.json(#"{"result":"reset","resets_left":0}"#) }
+            landed.on = true
+            return HTTPResponse(statusCode: 502, headers: [:], body: Data())
+        })
+        let clock = TestClock(Self.start)
+        let provider = makeProvider(http: http, clock: clock)
+        _ = await provider.refresh()
+        var used: [SpentReset] = []
+        let service = ClaudeResetClaimService(provider: provider, onResetUsed: { used.append($0) })
+        func reset(_ id: String) -> RateLimitReset {
+            RateLimitReset(id: id, expiresAt: Self.nextReset.expiresAt, type: .weekly)
+        }
+
+        let lost = await service.claim(reset("next#1"), redeemRequestID: "first-reset")
+        clock.set(Self.start.addingTimeInterval(ClaudeProvider.resetGrantsCheckInterval))
+        _ = await provider.refresh()
+        let next = await service.claim(reset("next#2"), redeemRequestID: "second-reset")
+
+        XCTAssertEqual(lost, .failed)
+        XCTAssertEqual(next, .success)
+        XCTAssertEqual(try claims(http).map(requestID), ["first-reset", "second-reset"])
+        XCTAssertEqual(used.map(\.itemID), ["next#2"])
+    }
+
+    func testAClaimAnthropicRefusesAsNotNextRereadsTheNextGrant() async {
+        let refused = RateLimitSwitch()
+        let http = makeHTTP(grants: refused.on ? Self.twoUseGrant(left: 2) : Self.grantsBlock, claim: { _ in
+            refused.on = true
+            return Self.json(#"{"result":"unavailable","reason":"not_next_grant"}"#)
+        })
+        let provider = makeProvider(http: http)
+        _ = await provider.refresh()
+        let service = ClaudeResetClaimService(
+            provider: provider, refreshAfterClaim: { _ = await provider.refresh() }
+        )
+
+        let outcome = await service.claim(Self.nextReset, redeemRequestID: Self.requestID)
+
+        XCTAssertEqual(outcome, .notNext, "the reset is still held, so the popover must keep it")
+        XCTAssertEqual(provider.resetGrantsCheck?.status?.claimableResetID, "next#1")
     }
 
     func testAuthRejectionNeverFallsBackToAnotherLogin() async throws {
@@ -150,7 +241,7 @@ final class ClaudeResetClaimTests: XCTestCase {
         XCTAssertEqual(retry, .success)
         let claims = http.requests.filter { $0.url.path.hasSuffix("/reset_rate_limits") }
         XCTAssertEqual(try claims.map(requestID), ["first-confirm", "first-confirm", "first-confirm"])
-        XCTAssertNil(provider.unsettledResetClaim)
+        XCTAssertTrue(provider.unsettledResetClaims.isEmpty)
     }
 
     func testClaimLiftsTheRateLimitCooldown() async {
@@ -182,7 +273,7 @@ final class ClaudeResetClaimTests: XCTestCase {
         let provider = makeProvider(http: http)
         _ = await provider.refresh()
 
-        XCTAssertFalse(ClaudeResetClaimService(provider: provider).isClaimable)
+        XCTAssertFalse(ClaudeResetClaimService(provider: provider).canClaim(Self.nextReset))
         let outcome = await provider.claimResetGrant(redeemRequestID: Self.requestID)
         XCTAssertEqual(outcome, .noCredit)
     }
@@ -221,39 +312,22 @@ final class ClaudeResetClaimTests: XCTestCase {
         XCTAssertNotNil(provider.resetGrantsCheck?.status)
     }
 
-    // MARK: - Live dry run (never runs by default)
-
-    /// Sends our real claim request with a grant id that matches no grant, so nothing can be spent. The
-    /// expected answer is HTTP 200 `unavailable`/`unknown_grant`. Opt in with
-    /// OPENUSAGE_LIVE_CLAUDE_CLAIM_DRYRUN=1.
-    func testLiveDryRunWithUnknownGrant() async throws {
-        guard ProcessInfo.processInfo.environment["OPENUSAGE_LIVE_CLAUDE_CLAIM_DRYRUN"] == "1" else {
-            throw XCTSkip("live dry run is opt-in (OPENUSAGE_LIVE_CLAUDE_CLAIM_DRYRUN=1)")
-        }
-        let authStore = ClaudeAuthStore()
-        let client = ClaudeUsageClient()
-        let state = try XCTUnwrap(authStore.loadCredentialSet().candidates.first {
-            $0.hasUsableAccessToken && authStore.liveUsageAvailability($0) == .available
-        }, "no usable Claude login")
-        if authStore.needsRefresh(state.oauth) { throw XCTSkip("token needs a refresh; open Claude Code first") }
-        let token = try XCTUnwrap(state.oauth.accessToken)
-        let config = try authStore.oauthConfig()
-        let profile = try ClaudeUsageClient.decodeProfile(try await client.fetchProfile(accessToken: token, config: config))
-        let org = try XCTUnwrap(profile.organization?.uuid)
-
-        let response = try await client.claimResetGrant(
-            accessToken: token, organizationUUID: org, grantID: "openusage-dryrun-probe",
-            requestID: UUID().uuidString, config: config
-        )
-        print("dry-run claim response (\(response.statusCode)): \(String(decoding: response.body, as: UTF8.self))")
-        XCTAssertEqual(response.statusCode, 200)
-        XCTAssertEqual(ClaudeProvider.resetClaimOutcome(from: response), .noCredit)
-    }
-
     // MARK: - Helpers
 
+    private nonisolated static func twoUseGrant(left: Int) -> String {
+        """
+        {"eligible":true,"grants":[
+          {"id":"next","resets_total":2,"resets_left":\(left),"ends_at":"2026-10-22T00:00:00Z","clears":["seven_day"]}
+        ],"next_grant_id":"next"}
+        """
+    }
+
+    private func claims(_ http: RoutingHTTPClient) -> [HTTPRequest] {
+        http.requests.filter { $0.url.path.hasSuffix("/reset_rate_limits") }
+    }
+
     private func makeHTTP(
-        grants: String = grantsBlock,
+        grants: @autoclosure @escaping @Sendable () -> String = grantsBlock,
         rateLimited: RateLimitSwitch = RateLimitSwitch(),
         claim: @escaping @Sendable (HTTPRequest) -> HTTPResponse
     ) -> RoutingHTTPClient {
@@ -263,7 +337,7 @@ final class ClaudeResetClaimTests: XCTestCase {
                 return HTTPResponse(statusCode: 429, headers: ["Retry-After": "3600"], body: Data())
             case "/api/oauth/usage":
                 return request.isClaudeResetGrantsCheck
-                    ? Self.json(#"{"cedar_ember":\#(grants)}"#)
+                    ? Self.json(#"{"cedar_ember":\#(grants())}"#)
                     : Self.json(#"{"five_hour":{"utilization":100,"resets_at":"2099-01-01T00:00:00.000Z"}}"#)
             case "/api/oauth/profile":
                 return Self.json(#"{"account":{"uuid":"acct"},"organization":{"uuid":"\#(Self.orgUUID)","organization_type":"claude_max"}}"#)
@@ -275,8 +349,9 @@ final class ClaudeResetClaimTests: XCTestCase {
         }
     }
 
-    private func makeProvider(http: RoutingHTTPClient, keychain: FakeKeychain = FakeKeychain()) -> ClaudeProvider {
-        let clock = TestClock(Self.start)
+    private func makeProvider(
+        http: RoutingHTTPClient, keychain: FakeKeychain = FakeKeychain(), clock: TestClock = TestClock(start)
+    ) -> ClaudeProvider {
         let authStore = ClaudeAuthStore(
             environment: FakeEnvironment(["CLAUDE_CONFIG_DIR": "/tmp/claude"]),
             files: FakeFiles(["/tmp/claude/.credentials.json": Self.fileCredentials]),
@@ -300,6 +375,15 @@ final class ClaudeResetClaimTests: XCTestCase {
     private nonisolated static func json(_ text: String) -> HTTPResponse {
         HTTPResponse(statusCode: 200, headers: [:], body: Data(text.utf8))
     }
+}
+
+private final class AnswerQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [String]
+
+    init(_ answers: [String]) { self.answers = answers }
+
+    func next() -> String { lock.withLock { answers.removeFirst() } }
 }
 
 /// Makes the mock usage endpoint answer 429 while `on`.

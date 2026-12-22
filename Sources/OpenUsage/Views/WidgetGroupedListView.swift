@@ -232,6 +232,7 @@ struct WidgetGroupedListView: View {
             data: data,
             onToggleResetDisplay: { dataStore.resetDisplayMode.toggle() },
             onToggleMeterStyle: { dataStore.meterStyle.toggle() },
+            paceHistory: { dataStore.paceHistoryGraph(for: descriptor, data: data) },
             condensedTop: condensedTop
         )
             .environment(\.resetClaim, resetClaims[providerID])

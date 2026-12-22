@@ -6,6 +6,10 @@ struct ClaudeMappedUsage: Equatable, Sendable {
     /// Provider header notice (amber triangle + tooltip) riding along with this usage, e.g. the
     /// rate-limited warning. `nil` for a clean fetch.
     var warning: String?
+    /// The lines repeat the last good usage instead of a new answer.
+    var isHeld = false
+    /// Anthropic answered that the account holds no reset grants.
+    var hasNoResets = false
 }
 
 enum ClaudeUsageMapper {
@@ -57,18 +61,18 @@ enum ClaudeUsageMapper {
     /// A Rate Limit Resets line held between fetches, minus every reset whose deadline has passed. Other
     /// lines pass through unchanged.
     static func droppingElapsedResetGrants(_ line: MetricLine, now: Date) -> MetricLine {
-        guard case .values(let label, let values, let colorHex, let expiriesAt, let unknownModels, let breakdown) = line,
-              expiriesAt.contains(where: { $0 <= now })
+        guard case .values(let label, let values, let colorHex, let resets, let unknownModels, let breakdown) = line,
+              resets.contains(where: { $0.expiresAt <= now })
         else { return line }
-        let elapsed = expiriesAt.filter { $0 <= now }.count
+        let held = resets.filter { $0.expiresAt > now }
         let remaining = values.map { value in
             var value = value
-            if value.kind == .count { value.number = max(0, value.number - Double(elapsed)) }
+            if value.kind == .count { value.number = max(0, value.number - Double(resets.count - held.count)) }
             return value
         }
         return .values(
             label: label, values: remaining, colorHex: colorHex,
-            expiriesAt: expiriesAt.filter { $0 > now },
+            resets: held,
             unknownModels: unknownModels, modelBreakdown: breakdown
         )
     }

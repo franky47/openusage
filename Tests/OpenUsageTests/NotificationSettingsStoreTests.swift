@@ -11,6 +11,7 @@ final class NotificationSettingsStoreTests: XCTestCase {
         store.underTenPercent = true
         store.healthyToClose = true
         store.closeToRunningOut = true
+        store.useYourReset = true
 
         store.resetToDefaults()
 
@@ -20,5 +21,20 @@ final class NotificationSettingsStoreTests: XCTestCase {
         XCTAssertFalse(reloaded.underTenPercent)
         XCTAssertFalse(reloaded.healthyToClose)
         XCTAssertFalse(reloaded.closeToRunningOut)
+        XCTAssertFalse(reloaded.useYourReset)
+    }
+
+    func testUseYourResetIsOffByDefaultAndPersists() {
+        let suiteName = "OpenUsageTests.notification-settings-reset-alert.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = NotificationSettingsStore(defaults: defaults)
+        XCTAssertFalse(store.useYourReset)
+        XCTAssertFalse(store.anyEnabled)
+
+        store.useYourReset = true
+
+        XCTAssertTrue(store.anyEnabled)
+        XCTAssertTrue(NotificationSettingsStore(defaults: defaults).useYourReset)
     }
 }

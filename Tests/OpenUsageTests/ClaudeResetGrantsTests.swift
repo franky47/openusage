@@ -12,8 +12,13 @@ final class ClaudeResetGrantsTests: XCTestCase {
     }
 
     private func countAndExpiries(_ line: MetricLine?) -> (Double?, [Date])? {
-        guard case .values(_, let values, _, let expiries, _, _) = line else { return nil }
-        return (values.first?.number, expiries)
+        guard case .values(_, let values, _, let resets, _, _) = line else { return nil }
+        return (values.first?.number, resets.map(\.expiresAt))
+    }
+
+    private func resets(_ line: MetricLine?) -> [RateLimitReset] {
+        guard case .values(_, _, _, let resets, _, _) = line else { return [] }
+        return resets
     }
 
     func testMapsEachRemainingResetWithItsGrantDeadline() throws {
@@ -94,8 +99,54 @@ final class ClaudeResetGrantsTests: XCTestCase {
 
     func testPopoverEntriesStayDistinctWhenResetsShareADeadline() {
         let deadline = now.addingTimeInterval(10 * 86_400)
-        let entries = RateLimitResetsDetail.entries(from: [deadline, deadline], now: now)
+        let entries = RateLimitResetsDetail.entries(
+            from: ["g#1", "g#2"].map { RateLimitReset(id: $0, expiresAt: deadline, type: .weekly) }, now: now
+        )
         XCTAssertEqual(entries.map(\.number), [1, 2])
-        XCTAssertEqual(Set(entries.map(\.key)).count, 2)
+        XCTAssertEqual(entries.map(\.id), ["g#1", "g#2"])
+    }
+
+    // MARK: - Reset items
+
+    func testEachUseLeftIsOneItemSortedByDeadline() throws {
+        let line = try resetsLine("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"id":"late","resets_total":1,"resets_left":1,"ends_at":"2026-10-22T16:00:00Z","clears":["five_hour","seven_day"]},
+          {"id":"soon","resets_total":2,"resets_left":2,"ends_at":"2026-10-01T00:00:00Z","clears":["seven_day_mystery"]}
+        ]}}
+        """)
+        let soon = OpenUsageISO8601.date(from: "2026-10-01T00:00:00Z")!
+        let late = OpenUsageISO8601.date(from: "2026-10-22T16:00:00Z")!
+        XCTAssertEqual(resets(line), [
+            RateLimitReset(id: "soon#1", expiresAt: soon, type: .unknown),
+            RateLimitReset(id: "soon#2", expiresAt: soon, type: .unknown),
+            RateLimitReset(id: "late#1", expiresAt: late, type: .weekly)
+        ])
+    }
+
+    /// The reset you spend leaves the list, and the one you still hold keeps its ID.
+    func testUsingOneResetOfAGrantKeepsTheIDOfTheOther() throws {
+        let line = try resetsLine("""
+        {"cedar_ember":{"eligible":true,"grants":[
+          {"id":"g","resets_total":2,"resets_left":1,"ends_at":"2026-10-01T00:00:00Z","clears":["seven_day"]}
+        ]}}
+        """)
+        XCTAssertEqual(resets(line).map(\.id), ["g#2"])
+    }
+
+    func testOnlyAPlainSevenDayClearIsAWeeklyReset() throws {
+        func type(_ clears: String) throws -> RateLimitReset.Kind? {
+            resets(try resetsLine("""
+            {"cedar_ember":{"eligible":true,"grants":[
+              {"id":"g","resets_left":1,"ends_at":"2026-10-01T00:00:00Z","clears":\(clears)}
+            ]}}
+            """)).first?.type
+        }
+        XCTAssertEqual(try type(#"["five_hour","seven_day","seven_day_overage_included"]"#), .weekly)
+        XCTAssertEqual(try type(#"["seven_day_overage_included"]"#), .fable)
+        XCTAssertEqual(try type(#"["five_hour"]"#), .unknown)
+        XCTAssertEqual(try type(#"["seven_day_fable"]"#), .unknown)
+        XCTAssertEqual(try type(#"[{"model":"fable"}]"#), .unknown)
+        XCTAssertEqual(try type("null"), .unknown)
     }
 }

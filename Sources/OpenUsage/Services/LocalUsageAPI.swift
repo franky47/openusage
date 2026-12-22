@@ -20,6 +20,11 @@ enum LocalUsageAPI {
         var limitDescriptors: [String: [WidgetDescriptor]] = [:]
         var errors: [String: String] = [:]
         var generatedAt = Date()
+        /// The pace planner input by card. `nil` where no history is loaded (the one-shot CLI): the limits
+        /// then carry no `pace`, because the plain line alone would hide a planned reset.
+        var paceInputs: [String: PacePlanner.Input]?
+        /// The usage history in memory, oldest first.
+        var history: [UsageHistoryRecord] = []
 
         /// Every known card the request token names — an exact card id, or a family id naming all of
         /// that family's cards. Pure string matching, deliberately: the answer never depends on which
@@ -41,9 +46,9 @@ enum LocalUsageAPI {
             return Response(status: 204, body: nil)
         }
 
-        let segments = path.split(separator: "?", maxSplits: 1)[0]
-            .split(separator: "/")
-            .map(String.init)
+        let parts = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let segments = (parts.first ?? "").split(separator: "/").map(String.init)
+        let query = parts.dropFirst().first.flatMap { URLComponents(string: "?\($0)")?.queryItems } ?? []
 
         switch (segments.count, segments.first, segments.dropFirst().first) {
         case (2, "v1", "limits"):
@@ -63,6 +68,20 @@ enum LocalUsageAPI {
             return Response(
                 status: 200,
                 body: LocalLimitsAPI.encode(providerIDs: providerIDs, state: state)
+            )
+
+        case (3, "v1", "history"):
+            guard method == "GET" else { return error(405, "method_not_allowed") }
+            let providerIDs = state.matchingCardIDs(for: segments[2])
+            guard !providerIDs.isEmpty else { return error(404, "provider_not_found") }
+            var since: Date?
+            if let item = query.first(where: { $0.name == "since" }) {
+                guard let date = item.value.flatMap(OpenUsageISO8601.date) else { return error(400, "invalid_since") }
+                since = date
+            }
+            return Response(
+                status: 200,
+                body: LocalHistoryAPI.encode(cardIDs: providerIDs, since: since, state: state)
             )
 
         case (2, "v1", "usage"):
@@ -135,7 +154,7 @@ enum LocalUsageAPI {
                 try container.encode(value, forKey: .value)
                 try container.encode(color, forKey: .color)        // explicit null, like the original
                 try container.encode(subtitle, forKey: .subtitle)
-            case .values(let label, let values, let color, let expiriesAt, _, _):
+            case .values(let label, let values, let color, let resets, _, _):
                 // Serialize as the original `text` shape (one combined `value` string) so existing
                 // local-API integrations keep working: dollars in full, counts compact — exactly the
                 // string the mapper used to produce (e.g. "$5.17 · 9.2M tokens").
@@ -148,7 +167,7 @@ enum LocalUsageAPI {
                 try container.encodeNil(forKey: .subtitle)
                 // Expose the soonest expiry (Codex reset credits) as ISO-8601 so consumers get the next
                 // one without us baking a display string — same `resetsAt` field a progress row uses.
-                try container.encodeIfPresent(expiriesAt.min().map(OpenUsageISO8601.string(from:)), forKey: .resetsAt)
+                try container.encodeIfPresent(resets.map(\.expiresAt).min().map(OpenUsageISO8601.string(from:)), forKey: .resetsAt)
             case .progress(let label, let used, let limit, let format, let resetsAt, let periodDurationMs, let color):
                 try container.encode("progress", forKey: .type)
                 try container.encode(label, forKey: .label)

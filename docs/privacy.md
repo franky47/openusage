@@ -61,6 +61,12 @@ to PostHog, a provider, or iCloud. Old source-file records are dropped as the sc
 identity caches that have not been used for 35 days are removed. OpenUsage's pricing engine runs after
 the cache is read, so its computed aggregates and totals are not persisted in this cache.
 
+OpenUsage keeps a history of your limits in `~/Library/Application Support/OpenUsage/history/`: how much
+you used, when each limit resets, and the resets you hold or used. It holds no credentials, emails,
+prompts or log lines. OpenUsage never deletes it, and never sends it anywhere: not to iCloud, not to a
+provider, not to analytics. Other apps on this Mac can read it through the
+[local HTTP API](local-http-api.md). To clear it, quit OpenUsage and delete the folder.
+
 If you explicitly turn on [iCloud Sync](icloud-sync.md), OpenUsage writes normalized daily tokens,
 spend, and model totals to its private iCloud container so your own Macs can show one combined summary.
 Credentials, account limits, provider responses, and raw logs are never written there. This is separate

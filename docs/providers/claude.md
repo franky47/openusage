@@ -26,15 +26,22 @@ back to the plan saved with your login.
 ## Rate limit resets
 
 Anthropic occasionally grants free usage-limit resets — for example, one reset for Pro and Max
-subscribers when a new model launches. Using one refills your session and weekly limits right away.
+subscribers when a new model launches. Using one refills the limits of its type right away.
 The Rate Limit Resets row counts the resets you have left, with a colored dot for the soonest deadline
 (blue beyond a week, yellow within a week, red within 48 hours), and hovering the value opens the same
-timeline popover Codex uses. A reset whose grant has no deadline still counts, but has no date to show.
+timeline popover Codex uses. Each reset shows its type:
+
+- **Weekly** refills your weekly limit and your Fable limit. Some also refill your session.
+- **Fable** refills your Fable limit, and gives back what Fable used on your weekly limit.
+- No type means that Anthropic described the reset in a way OpenUsage doesn't know yet.
+
+A reset whose grant has no deadline still counts, but has no date to show.
 Accounts outside the program read `0 available`; if Anthropic doesn't report the program at all for
 your plan, or reports a reset OpenUsage can't read, the row shows **No data**.
 
-To use a reset, hover a node in the popover and click **Use**, then confirm. Anthropic decides which
-reset is spent (the next one it offers), and the confirm card says which limits it refills. The claim
+To use a reset, hover it in the popover and click **Use**, then confirm. Anthropic decides which reset
+you can use next, so **Use** appears only on that one, and the confirm card says which limits it
+refills. When Anthropic picks another reset before you confirm, OpenUsage sends nothing. The claim
 only ever uses the login the resets were read with, never another Claude login on the Mac. If that
 login is gone, nothing is sent. Afterwards OpenUsage refreshes Claude right away, even during an
 "Updates blocked by Anthropic" wait, so the meters and the count show the result. The popover reports
@@ -42,10 +49,11 @@ one of these:
 
 - **Reset claimed** — your limits were refilled.
 - **Your usage doesn't need a reset yet** — Anthropic refused because you aren't limited; nothing was spent.
-- **That reset is no longer available** — it was used elsewhere, expired, or isn't the next one; nothing was spent.
+- **That reset is no longer available** — it was used elsewhere or expired; nothing was spent.
+- **You can't use that reset right now** — Anthropic picked another reset to go first. You still hold this one; nothing was spent.
 - **Your reset may still be going through** — Anthropic took the request but couldn't confirm it yet. Check again in a minute.
 - **Resets can't be used right now** — a cooldown, a paused reset, or lower-priority mode is active.
-- **Couldn't reset usage** — a network or sign-in problem, or an answer OpenUsage doesn't recognize. Trying again is safe: if Anthropic's answer never arrived, the retry reuses the first attempt's request id (even after reopening the popover), so it can't spend a second reset.
+- **Couldn't reset usage** — a network or sign-in problem, or an answer OpenUsage doesn't recognize. Trying again is safe: if Anthropic's answer never arrived, a retry of the same reset reuses the first attempt's request id (even after reopening the popover), so it can't spend a second reset.
 
 **Use** only appears when Anthropic says your account is eligible and names a next reset. You can
 also use a reset with `/rate-limit-options` in Claude Code.

@@ -38,10 +38,12 @@ final class ClaudeProvider: ProviderRuntime {
     /// A successful live fetch discards it; only a login verified against the card's account consumes it.
     private var pendingLaunchSnapshot: ProviderSnapshot?
     var resetGrantsCheck: ClaudeResetGrantsCheck?
+    var loggedGrantClears: [String: String] = [:]
     /// Bumped by each claim, so a grants read that started before it can't cache pre-claim grants.
     var resetClaimEpoch = 0
-    /// The last claim whose answer never arrived, kept so a retry of that grant reuses its request id.
-    var unsettledResetClaim: (grantID: String, requestID: String)?
+    /// Claims that may have landed without Anthropic saying so, by reset item ID, kept so a retry of that
+    /// reset reuses its request id.
+    var unsettledResetClaims: [RateLimitReset.ID: (requestID: String, firstSentAt: Date)] = [:]
 
     /// The plan Anthropic's profile endpoint reports for the current access token. Claude Code stamps
     /// `subscriptionType` / `rateLimitTier` into the login at sign-in and never updates them (a token refresh
@@ -340,7 +342,7 @@ final class ClaudeProvider: ProviderRuntime {
         }
 
         MetricLine.appendNoDataIfNeeded(&mapped.lines)
-        return ProviderSnapshot.make(
+        var snapshot = ProviderSnapshot.make(
             provider: provider,
             plan: mapped.plan,
             lines: mapped.lines,
@@ -348,6 +350,9 @@ final class ClaudeProvider: ProviderRuntime {
             usageHistory: usageHistory,
             warning: warning
         )
+        snapshot.limitsAreHeld = mapped.isHeld
+        snapshot.hasNoResets = mapped.hasNoResets
+        return snapshot
     }
 
     private func fetchLiveUsage(
@@ -432,11 +437,12 @@ final class ClaudeProvider: ProviderRuntime {
         }
 
         var mapped = try ClaudeUsageMapper.mapUsageResponse(response, credentials: working.oauth, now: now())
-        if let resetGrants = try await resetGrantsLine(
+        if let resetGrants = try await resetGrantsStatus(
             credentials: working.oauth, expectedGeneration: expectedGeneration,
             forceDesktopFallback: forceDesktopGeneration
         ) {
-            mapped.lines.append(resetGrants)
+            if let line = resetGrants.line(now: now()) { mapped.lines.append(line) }
+            mapped.hasNoResets = !resetGrants.isInProgram
         }
         // Only after the usage call succeeded: the token is known-good, so a profile failure here is a
         // label problem, never an auth signal, and it must not take the bars down with it.
@@ -586,6 +592,7 @@ final class ClaudeProvider: ProviderRuntime {
             }
             return mapped
         }
+        mapped.isHeld = true
         mapped.lines.append(ClaudeUsageMapper.rateLimitedNote(retryAfterSeconds: retryAfterSeconds))
         mapped.warning = ClaudeUsageMapper.rateLimitedWarning(retryAfterSeconds: retryAfterSeconds)
         return mapped

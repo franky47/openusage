@@ -46,13 +46,13 @@ enum CodexUsageMapper {
 
         // On-demand rate-limit reset credits, shown before Credits — mirrors the JS plugin (PR #577).
         // The row reads "2 available" (the count is carried raw, so the menu-bar tile reads the same
-        // number); each still-available credit's expiry rides along in `expiriesAt` and surfaces in the
+        // number); each still-available credit rides along in `resets` and its expiry surfaces in the
         // row's hover tooltip ("Resets expire in: …").
         if let resets = readResetCredits(body: body, resetCredits: resetCredits) {
             lines.append(.values(
                 label: "Rate Limit Resets",
                 values: [MetricValue(number: Double(resets.count), kind: .count, label: "available")],
-                expiriesAt: resets.expiries
+                resets: resets.items
             ))
         }
 
@@ -239,7 +239,7 @@ enum CodexUsageMapper {
         ]
     }
 
-    /// On-demand reset credits: the floored available count plus each still-available credit's expiry
+    /// On-demand reset credits: the floored available count plus each still-available credit
     /// (sorted soonest-first, for the row's hover tooltip).
     ///
     /// Prefers the dedicated `/rate-limit-reset-credits` payload (the only source that carries the
@@ -249,13 +249,13 @@ enum CodexUsageMapper {
     static func readResetCredits(
         body: [String: Any],
         resetCredits: HTTPResponse?
-    ) -> (count: Int, expiries: [Date])? {
+    ) -> (count: Int, items: [RateLimitReset])? {
         guard let source = resetCreditsSource(body: body, resetCredits: resetCredits),
               let count = ProviderParse.number(source["available_count"]).flatMap({ ProviderParse.int($0.rounded(.down)) }), count >= 0
         else {
             return nil
         }
-        return (count, availableExpiries(in: source["credits"]))
+        return (count, availableCredits(in: source["credits"]))
     }
 
     /// The dictionary the count and expiry list are read from: the dedicated endpoint's body when it
@@ -275,21 +275,29 @@ enum CodexUsageMapper {
         return body["rate_limit_reset_credits"] as? [String: Any]
     }
 
-    /// Every still-available credit's `expires_at`, sorted soonest-first. `status` is optional upstream,
+    /// Every still-available credit with an `expires_at`, sorted soonest-first. `status` is optional upstream,
     /// so a credit is kept when it's explicitly "available" *or* carries no status at all — only an
     /// explicitly non-available state (e.g. "consumed"/"expired") is dropped. Filtering hard on
     /// `== "available"` would otherwise blank the whole expiry list (tooltip + 24h warning) for responses
     /// that omit status, even though `available_count` reported credits. `expires_at` is parsed as an
     /// ISO-8601 string or an epoch number.
-    private static func availableExpiries(in value: Any?) -> [Date] {
+    private static func availableCredits(in value: Any?) -> [RateLimitReset] {
         guard let credits = value as? [[String: Any]] else { return [] }
         return credits
             .filter { credit in
                 guard let status = credit["status"] as? String else { return true }
                 return status == "available"
             }
-            .compactMap { parseExpiry($0["expires_at"]) }
-            .sorted()
+            .enumerated()
+            .compactMap { index, credit in
+                guard let expiresAt = parseExpiry(credit["expires_at"]) else { return nil }
+                guard let id = credit["id"] as? String, !id.isEmpty else {
+                    AppLog.warn(LogTag.plugin("codex"), "reset credit has no id; it can't be claimed from OpenUsage")
+                    return RateLimitReset(id: "no-id#\(index)", expiresAt: expiresAt, type: .unknown)
+                }
+                return RateLimitReset(id: id, expiresAt: expiresAt, type: .codexCredit)
+            }
+            .soonestFirst()
     }
 
     private static func parseExpiry(_ value: Any?) -> Date? {

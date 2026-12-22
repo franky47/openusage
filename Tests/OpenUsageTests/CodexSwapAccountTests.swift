@@ -293,7 +293,9 @@ final class CodexSwapAccountTests: XCTestCase {
         }
         let service = CodexResetClaimService(authStore: auth(a, files: files, keychain: FakeKeychain()),
             usageClient: CodexUsageClient(http: http), refreshAfterClaim: {})
-        let result = await service.claim(creditExpiringAt: expiry, redeemRequestID: "test-only")
+        let result = await service.claim(
+            RateLimitReset(id: "a-credit", expiresAt: expiry, type: .codexCredit), redeemRequestID: "test-only"
+        )
         XCTAssertEqual(result, .success)
         XCTAssertEqual(http.requests.filter { $0.method == "POST" }.count, 1)
     }

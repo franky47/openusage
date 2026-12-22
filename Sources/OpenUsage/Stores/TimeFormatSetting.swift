@@ -21,7 +21,7 @@ enum TimeFormatSetting: String, Hashable, Sendable, CaseIterable, UserDefaultsBa
     }
 
     /// Short time string ("5:30 PM" / "17:30") honoring the override, via the locale's hour cycle.
-    func shortTime(_ date: Date, base: Locale = .current) -> String {
+    func shortTime(_ date: Date, base: Locale = .current, timeZone: TimeZone = .current) -> String {
         var components = Locale.Components(locale: base)
         switch self {
         case .auto:
@@ -32,7 +32,7 @@ enum TimeFormatSetting: String, Hashable, Sendable, CaseIterable, UserDefaultsBa
             components.hourCycle = .zeroToTwentyThree
         }
         return date.formatted(
-            Date.FormatStyle(date: .omitted, time: .shortened, locale: Locale(components: components))
+            Date.FormatStyle(date: .omitted, time: .shortened, locale: Locale(components: components), timeZone: timeZone)
         )
     }
 }

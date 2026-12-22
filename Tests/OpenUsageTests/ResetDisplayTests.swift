@@ -133,7 +133,7 @@ final class ResetDisplayTests: XCTestCase {
         var data = WidgetData(title: "Rate Limit Resets", icon: .providerMark("codex"),
                               kind: .count, used: 0, limit: nil)
         data.values = [MetricValue(number: 1, kind: .count, label: "available")]
-        data.expiriesAt = [Date().addingTimeInterval(12 * 24 * 3600 + 18 * 3600)] // ~12d18h out
+        data.resets = resets([Date().addingTimeInterval(12 * 24 * 3600 + 18 * 3600)]) // ~12d18h out
 
         XCTAssertEqual(data.unboundedDetail, "1 available")
 
@@ -151,10 +151,10 @@ final class ResetDisplayTests: XCTestCase {
         var data = WidgetData(title: "Rate Limit Resets", icon: .providerMark("codex"),
                               kind: .count, used: 0, limit: nil)
         data.values = [MetricValue(number: 2, kind: .count, label: "available")]
-        data.expiriesAt = [
+        data.resets = resets([
             Date().addingTimeInterval(12 * 24 * 3600 + 18 * 3600), // ~12d18h
             Date().addingTimeInterval(22 * 24 * 3600 + 12 * 3600)  // ~22d12h
-        ]
+        ])
         data.resetDisplayMode = .relative
 
         XCTAssertEqual(data.unboundedDetail, "2 available")
@@ -170,22 +170,22 @@ final class ResetDisplayTests: XCTestCase {
         data.values = [MetricValue(number: 2, kind: .count, label: "available")]
 
         // Soonest under 48 hours -> red, even though a later credit is well outside it.
-        data.expiriesAt = [
+        data.resets = resets([
             now.addingTimeInterval(WidgetData.expiryCriticalWindow - 3600),
             now.addingTimeInterval(WidgetData.expiryWarningWindow + 10 * 24 * 3600)
-        ]
+        ])
         XCTAssertEqual(data.expirySeverity(now: now), .critical)
 
         // Under 7 days but outside 48 hours -> yellow.
-        data.expiriesAt = [now.addingTimeInterval(WidgetData.expiryCriticalWindow + 3600)]
+        data.resets = resets([now.addingTimeInterval(WidgetData.expiryCriticalWindow + 3600)])
         XCTAssertEqual(data.expirySeverity(now: now), .warning)
 
         // Every credit comfortably outside the warning window -> blue.
-        data.expiriesAt = [now.addingTimeInterval(WidgetData.expiryWarningWindow + 24 * 3600)]
+        data.resets = resets([now.addingTimeInterval(WidgetData.expiryWarningWindow + 24 * 3600)])
         XCTAssertEqual(data.expirySeverity(now: now), .normal)
 
         // No expiries at all -> no dot.
-        data.expiriesAt = []
+        data.resets = []
         XCTAssertNil(data.expirySeverity(now: now))
     }
 
@@ -203,11 +203,11 @@ final class ResetDisplayTests: XCTestCase {
         // exact expiry time with its countdown. Per-credit dot color reuses the row's severity bands.
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let entries = RateLimitResetsDetail.entries(
-            from: [
+            from: resets([
                 // Deliberately out of order to prove the sort.
                 now.addingTimeInterval(12 * 24 * 3600 + 18 * 3600),          // ~12d18h -> blue
                 now.addingTimeInterval(WidgetData.expiryCriticalWindow - 3600) // <48h  -> red, soonest
-            ],
+            ]),
             now: now
         )
 
@@ -218,10 +218,27 @@ final class ResetDisplayTests: XCTestCase {
         XCTAssertEqual(entries[1].countdown, "12d 18h")        // countdown trails
     }
 
+    func testResetsPopoverNamesOnlyKnownClaudeResetTypes() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func label(_ type: RateLimitReset.Kind) -> String? {
+            RateLimitResetsDetail.entries(
+                from: [RateLimitReset(id: "r", expiresAt: now.addingTimeInterval(86_400), type: type)], now: now
+            ).first?.typeLabel
+        }
+        XCTAssertEqual(label(.weekly), "Weekly")
+        XCTAssertEqual(label(.fable), "Fable")
+        XCTAssertNil(label(.codexCredit))
+        XCTAssertNil(label(.unknown))
+    }
+
+    private func resets(_ expiries: [Date]) -> [RateLimitReset] {
+        expiries.enumerated().map { RateLimitReset(id: "credit-\($0)", expiresAt: $1, type: .codexCredit) }
+    }
+
     func testResetsPopoverPastDueAndImminentEntriesReadSoonWithNoCountdown() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         for offset in [-60.0, 180.0] {
-            let entries = RateLimitResetsDetail.entries(from: [now.addingTimeInterval(offset)], now: now)
+            let entries = RateLimitResetsDetail.entries(from: resets([now.addingTimeInterval(offset)]), now: now)
 
             XCTAssertEqual(entries.count, 1)
             XCTAssertEqual(entries[0].time, "Expiring soon")
@@ -252,18 +269,18 @@ final class ResetDisplayTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
 
         // Zero credits -> the genuine empty state.
-        XCTAssertEqual(RateLimitResetsDetail.content(count: 0, expiries: [], now: now), .empty)
+        XCTAssertEqual(RateLimitResetsDetail.content(count: 0, resets: [], now: now), .empty)
 
         // Credits present but no expiry list (dedicated fetch unavailable -> usage-body count fallback):
         // must NOT read "no resets"; it states the count instead.
         XCTAssertEqual(
-            RateLimitResetsDetail.content(count: 3, expiries: [], now: now),
+            RateLimitResetsDetail.content(count: 3, resets: [], now: now),
             .unknownExpiries(count: 3)
         )
 
         // Expiries present -> the timeline.
-        let expiries = [now.addingTimeInterval(4 * 24 * 3600)]
-        guard case .timeline(let entries) = RateLimitResetsDetail.content(count: 1, expiries: expiries, now: now) else {
+        let resets = resets([now.addingTimeInterval(4 * 24 * 3600)])
+        guard case .timeline(let entries) = RateLimitResetsDetail.content(count: 1, resets: resets, now: now) else {
             return XCTFail("expected timeline")
         }
         XCTAssertEqual(entries.count, 1)
