@@ -3,7 +3,7 @@ import Foundation
 /// Plans the pace line of one card around its banked resets: which window each reset goes into, when to
 /// use it, and the line that gets there. All values are percent of the limit, 0 to 100.
 ///
-/// Pure logic (no SwiftUI, no I/O). The rules live in `docs/research/usage-history-pace-plan.md`.
+/// Pure logic (no SwiftUI, no I/O). The rules live in `docs/pacing.md`.
 enum PacePlanner {
     /// Two window ends closer than this are the same window: the API reports 03:59:59 and 04:00:00.
     static let windowTolerance: TimeInterval = 60
