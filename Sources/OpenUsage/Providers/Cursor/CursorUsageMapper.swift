@@ -376,6 +376,7 @@ enum CursorUsageMapper {
                 models: modelsByDay[day, default: [:]].map { model, accumulator in
                     accumulator.entry(model: model)
                 }
+                .sorted { $0.model.localizedStandardCompare($1.model) == .orderedAscending }
             )
         })
         SpendTileMapper.appendTokenUsage(series, to: &lines, now: now, estimated: true,
@@ -411,7 +412,9 @@ enum CursorUsageMapper {
         func entry(model: String) -> ModelUsageEntry {
             // A single variant with the family's own name is not a breakdown — leave `variants` nil so
             // the hover tooltip falls back to plain figures.
-            let list = variants.map { ModelUsageVariant(model: $0.key, totalTokens: $0.value.tokens, costUSD: $0.value.costUSD) }
+            let list = variants
+                .map { ModelUsageVariant(model: $0.key, totalTokens: $0.value.tokens, costUSD: $0.value.costUSD) }
+                .sorted { $0.model.localizedStandardCompare($1.model) == .orderedAscending }
             let isTrivial = list.count == 1 && list[0].model == model
             return ModelUsageEntry(model: model, totalTokens: tokens, costUSD: costUSD,
                                    variants: isTrivial ? nil : list)

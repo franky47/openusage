@@ -79,6 +79,7 @@ struct DailyUsageAccumulator {
             DailyModelUsageEntry(
                 date: day,
                 models: modelsByDay[day, default: [:]].map { model, accumulator in accumulator.entry(model: model) }
+                    .sorted { $0.model.localizedStandardCompare($1.model) == .orderedAscending }
             )
         })
         return LogUsageScan(

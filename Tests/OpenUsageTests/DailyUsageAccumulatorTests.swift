@@ -50,3 +50,17 @@ final class DailyUsageAccumulatorTests: XCTestCase {
         XCTAssertEqual(scan.unknownModelsByDay, ["2024-06-02": ["mystery-model"]])
     }
 }
+
+final class DailyUsageAccumulatorModelOrderTests: XCTestCase {
+    /// Dictionary order is not stable, so two scans of the same events used to list a day's models in
+    /// different orders, and the same usage compared unequal from one refresh to the next.
+    func testADaysModelsComeSortedByName() {
+        let names = (0..<20).map { "model-\($0)" }
+        var accumulator = DailyUsageAccumulator()
+        for name in names.reversed() {
+            accumulator.add(day: "2026-12-25", tokens: 100, cost: 0.01, model: name)
+        }
+        let models = accumulator.build().modelUsage?.daily.first?.models.map(\.model)
+        XCTAssertEqual(models, names.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+    }
+}
