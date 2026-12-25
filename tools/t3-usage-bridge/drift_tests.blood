@@ -1,0 +1,126 @@
+namespace t3_usage_bridge
+
+priv const GOOD_LINE: str = "[2026-12-24T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"seven_day\":{\"utilization\":0.5,\"resetsAt\":1}}}}}}"
+priv const CHANGED_LINE: str = "[2026-12-24T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"limits\":{}}}}"
+priv const TURN_LINE: str = "[2026-12-24T10:00:00.000Z] NTIVE: {\"provider\":\"claudeAgent\",\"event\":{\"type\":\"result\"}}"
+
+priv fn scan_of(lines: Vec<str>) -> Scan {
+    let scan = Scan {}
+    let text = ""
+    for line in lines { text.push("$line\n") }
+    scan_text(text, 0, mut scan)
+    scan
+}
+
+test "readable logs show no drift" {
+    assert detect_drift(scan_of([TURN_LINE, GOOD_LINE, CHANGED_LINE])) == .None
+}
+
+test "one unreadable line at the end is a line cut off mid-write, not drift" {
+    let scan = scan_of([GOOD_LINE, CHANGED_LINE])
+    assert scan.newest_unreadable_run() == 1
+    assert detect_drift(scan) == .None
+}
+
+test "two unreadable lines at the end mean the format changed" {
+    let scan = scan_of([GOOD_LINE, CHANGED_LINE, TURN_LINE, CHANGED_LINE])
+    assert scan.newest_unreadable_run() == 2
+    assert detect_drift(scan) == .Some(.UnreadableLines)
+}
+
+test "a readable line ends the unreadable run" {
+    assert scan_of([CHANGED_LINE, CHANGED_LINE, GOOD_LINE]).newest_unreadable_run() == 0
+}
+
+test "many Claude turns without any rate-limit line mean the marker changed" {
+    let turns: Vec<str> = []
+    for _ in 0..TURNS_FOR_DRIFT { turns.push(TURN_LINE.clone()) }
+    let scan = scan_of(turns)
+    assert scan.claude_turns == TURNS_FOR_DRIFT && scan.rate_limit_lines == 0
+    assert detect_drift(scan) == .Some(.NoRateLimitLines)
+    turns.push(GOOD_LINE.clone())
+    assert detect_drift(scan_of(turns)) == .None
+}
+
+test "a few Claude turns without a rate-limit line are not drift" {
+    assert detect_drift(scan_of([TURN_LINE, TURN_LINE])) == .None
+}
+
+test "the newest events count across logs, by their time" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-usage-bridge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join("events.a.log")?, "$GOOD_LINE\n${at_time(CHANGED_LINE, "2026-12-24T11:00:00.000Z")}\n")?
+        std.sys.write_text(tmp.join("events.b.log")?, "${at_time(CHANGED_LINE, "2026-12-24T12:00:00.000Z")}\n")?
+        std.sys.write_text(tmp.join("events.c.log")?, "$TURN_LINE\n")?
+        let scan = scan_logs(tmp.path(), 0)?
+        assert scan.rate_limit_lines == 3
+        assert detect_drift(scan) == .Some(.UnreadableLines)
+        std.sys.write_text(tmp.join("events.d.log")?, "${at_time(GOOD_LINE, "2026-12-24T13:00:00.000Z")}\n")?
+        assert detect_drift(scan_logs(tmp.path(), 0)?) == .None
+    }
+}
+
+test "a last line without a line break waits for the next run" {
+    let scan = Scan {}
+    scan_text("$GOOD_LINE\n$CHANGED_LINE\n${GOOD_LINE[..40]}", 0, mut scan)
+    assert scan.newest_unreadable_run() == 1 && scan.rate_limit_lines == 2
+    scan_text(GOOD_LINE, 0, mut scan)
+    assert scan.rate_limit_lines == 2
+}
+
+test "rate-limit events whose windows all have new names are unreadable" {
+    let renamed = "[2026-12-24T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"weekly\":{\"utilization\":0.5,\"resetsAt\":1}}}}}}"
+    let scan = scan_of([GOOD_LINE, renamed.clone(), renamed])
+    assert detect_drift(scan) == .Some(.UnreadableLines)
+}
+
+test "status-only events are valid, and leave the unreadable run as it is" {
+    let status_only = "[2026-12-24T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\"}}}}"
+    assert parse_line(status_only)?.is_empty()
+    let healthy = scan_of([GOOD_LINE, status_only.clone(), status_only.clone()])
+    assert healthy.unreadable == 0 && detect_drift(healthy) == .None
+    let changed = scan_of([CHANGED_LINE, status_only.clone(), CHANGED_LINE, status_only])
+    assert detect_drift(changed) == .Some(.UnreadableLines)
+}
+
+test "background-task results are not finished turns" {
+    let notification = "[2026-12-24T10:00:00.000Z] NTIVE: {\"provider\":\"claudeAgent\",\"event\":{\"type\":\"result\",\"origin\":{\"kind\":\"task-notification\"}}}"
+    let scan = scan_of([notification, TURN_LINE])
+    assert scan.claude_turns == 1
+}
+
+test "the marker inside another event, such as a tool's input, is not a rate-limit line" {
+    let tool_call = "[2026-12-24T10:00:00.000Z] NTIVE: {\"provider\":\"claudeAgent\",\"event\":{\"payload\":{\"type\":\"assistant\",\"input\":{\"type\":\"rate_limit_event\"}}}}"
+    let scan = scan_of([GOOD_LINE, tool_call.clone(), tool_call])
+    assert scan.rate_limit_lines == 1 && scan.unreadable == 0
+    assert detect_drift(scan) == .None
+}
+
+test "lines older than the cutoff count neither as turns nor as rate-limit lines" {
+    let scan = Scan {}
+    let old_event = "[2026-12-20T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"seven_day\":{\"utilization\":0.5,\"resetsAt\":1}}}}}}"
+    let text = "$old_event\n"
+    for _ in 0..TURNS_FOR_DRIFT { text.push("$TURN_LINE\n") }
+    let since_ns = std.time.parse_rfc3339("2026-12-24T00:00:00.000Z")?.ns
+    scan_text(text, since_ns, mut scan)
+    assert scan.rate_limit_lines == 0 && scan.readings.is_empty()
+    assert detect_drift(scan) == .Some(.NoRateLimitLines)
+}
+
+test "one renamed window counts toward drift while the known windows still post" {
+    let renamed = "[2026-12-24T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"five_hour\":{\"utilization\":0.2,\"resetsAt\":1},\"weekly\":{\"utilization\":0.5,\"resetsAt\":1}}}}}}"
+    let scan = scan_of([GOOD_LINE, renamed.clone(), renamed])
+    assert scan.readings.len() == 3
+    assert detect_drift(scan) == .Some(.UnreadableLines)
+    assert !has_unknown_window(GOOD_LINE)
+}
+
+priv fn at_time(line: str, time: str) -> str {
+    line.replace("2026-12-24T10:00:00.000Z", time)
+}
+
+test "the per-model windows the bridge leaves out are not drift" {
+    let per_model = "[2026-12-24T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"unifiedWindows\":{\"seven_day\":{\"utilization\":0.5,\"resetsAt\":1},\"seven_day_opus\":{\"utilization\":0.1,\"resetsAt\":1},\"seven_day_sonnet\":{\"utilization\":0.1,\"resetsAt\":1}}}}}}"
+    assert detect_drift(scan_of([per_model.clone(), per_model])) == .None
+}

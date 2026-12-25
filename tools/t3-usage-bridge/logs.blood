@@ -1,0 +1,121 @@
+namespace t3_usage_bridge
+
+/// T3 Code rotates a log near 10 MB. The last 2 MB of each log holds the newest events of an active session;
+/// a log whose last rate-limit line sits further back is an idle one, and newer logs carry fresher numbers.
+pub const TAIL_BYTES: u64 = 2 * 1024 * 1024
+pub const RECENT_NS: i64 = 24 * 3600 * 1_000_000_000
+
+pub const CLAUDE_MARKER: str = "\"provider\":\"claudeAgent\""
+pub const TURN_END_MARKER: str = "\"type\":\"result\""
+/// A result that only reports a background task. It ends no turn of the user's.
+pub const TASK_NOTIFICATION_MARKER: str = "\"kind\":\"task-notification\""
+
+/// What the logs hold: readings, and the counts that show whether the log format still matches.
+pub struct Scan {
+    pub readings: Vec<Reading> = [],
+    pub unreadable: u64 = 0,
+    pub rate_limit_lines: u64 = 0,
+    pub claude_turns: u64 = 0,
+    /// The two newest rate-limit events across every log, and whether each one was unreadable.
+    pub newest: Option<Outcome> = .None,
+    pub second_newest: Option<Outcome> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Outcome {
+    pub at_ns: i64,
+    pub unreadable: bool,
+}
+
+/// How many of the newest rate-limit events, at most two, are unreadable in a row.
+pub fn Scan.newest_unreadable_run(scan: Scan) -> u64 {
+    let .Some(newest) = scan.newest else { return 0 }
+    if !newest.unreadable { return 0 }
+    if scan.second_newest is .Some(second) && second.unreadable { 2 } else { 1 }
+}
+
+priv fn note(mut scan: Scan, outcome: Outcome) {
+    match scan.newest {
+        .Some(newest) if newest.at_ns > outcome.at_ns => {
+            if scan.second_newest is .Some(second) && second.at_ns > outcome.at_ns { return }
+            scan.second_newest = .Some(outcome)
+        },
+        _ => {
+            scan.second_newest = scan.newest
+            scan.newest = .Some(outcome)
+        },
+    }
+}
+
+/// Every reading in the event logs under `dir` changed since `since_ns`.
+pub fn scan_logs(dir: str, since_ns: i64) -> Scan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let scan = Scan {}
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .File || !is_event_log(entry.name) { continue }
+        let path = std.path.join(dir, entry.name)
+        if recent_tail(path, since_ns)? is .Some(text) { scan_text(text, since_ns, mut scan) }
+    }
+    scan
+}
+
+/// `events.<id>.log` and its rotated copies `events.<id>.log.1`, `.2`, …
+pub fn is_event_log(name: str) -> bool {
+    name.starts_with("events.") && (name.ends_with(".log") || name.contains(".log."))
+}
+
+/// The last `TAIL_BYTES` of `path` from its first whole line. None when it is older than
+/// `since_ns`, or T3 Code rotated it away after the listing.
+priv fn recent_tail(path: str, since_ns: i64) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if std.sys.Fs.stat(path)?.modified.ns < since_ns { return .None }
+        .Some(read_tail(path, TAIL_BYTES)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+pub fn read_tail(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let start = if size > max_bytes { size - max_bytes } else { 0 }
+    let bytes = std.bytes.Bytes.with_capacity(size - start)
+    let _ = std.sys.Fs.read_at(fd, start, size - start, mut bytes)?
+    if start == 0 { return std.text.from_utf8_lossy(bytes) }
+    let raw = bytes.view_of()
+    let .Some(first_break) = std.bytes.find_byte_opt(raw, '\n') else { return "" }
+    std.text.from_utf8_lossy(raw[first_break + 1..])
+}
+
+/// Adds every whole line in `text` from `since_ns` on to `scan`.
+/// A last line without a line break is one T3 Code is still writing, so it waits for the next run.
+pub fn scan_text(text: str, since_ns: i64, mut scan: Scan) {
+    let lines = text.lines_views()
+    let whole_lines = if text.ends_with("\n") || lines.is_empty() { lines.len() } else { lines.len() - 1 }
+    for line in lines[..whole_lines] {
+        let turn_end = is_claude_turn_end(line)
+        let rate_limit = is_rate_limit_line(line)
+        if !turn_end && !rate_limit { continue }
+        // A line without a time is one the format change reached, so it counts as the newest.
+        let at_ns = line_time_ns(line) ?? std.i64.MAX
+        if at_ns < since_ns { continue }
+        if turn_end { scan.claude_turns += 1 }
+        if !rate_limit || is_other_event(line) { continue }
+        scan.rate_limit_lines += 1
+        let readings = parse_line(line) catch {
+            Unreadable {} => {
+                scan.unreadable += 1
+                note(mut scan, Outcome { at_ns, unreadable: true })
+                continue
+            },
+        }
+        if readings.is_empty() { continue }
+        note(mut scan, Outcome { at_ns, unreadable: has_unknown_window(line) })
+        scan.readings.append_move(move readings)
+    }
+}
+
+priv fn is_claude_turn_end(line: str) -> bool {
+    line.contains(CLAUDE_MARKER) && line.contains(TURN_END_MARKER) && !line.contains(TASK_NOTIFICATION_MARKER)
+}

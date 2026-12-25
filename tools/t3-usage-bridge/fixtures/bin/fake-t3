@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stands in for `t3` in tests: checks the `t3 thread start` arguments and prints a thread id.
+if [ "$1 $2" != "thread start" ] || [ "$5" != "--worktree" ] || [ -z "$6" ] || [ "$7" != "--title" ] || [ "$9" != "--branch" ]; then
+    echo "unexpected arguments: $*" >&2
+    exit 2
+fi
+case "$4" in
+    *"changed the format of its provider logs"*) ;;
+    *) echo "unexpected prompt" >&2; exit 2 ;;
+esac
+echo "thread-in-$3-from-$6"

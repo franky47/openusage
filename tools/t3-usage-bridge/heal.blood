@@ -1,0 +1,110 @@
+namespace t3_usage_bridge
+
+/// The installed builds (their `--base` commits) that already had a fix thread started, one per line.
+/// Keyed by build, not by T3 Code version: the nightly version changes every day, and until the user
+/// installs the fix, a thread for each would repeat the same work.
+pub const REPORTED_FILE: str = "fix-started-builds"
+/// The T3 Code versions whose format change was only logged, with self-healing off. Kept apart, so that
+/// turning self-healing on later still starts a fix thread.
+pub const LOGGED_FILE: str = "logged-t3-versions"
+
+priv const T3_TIMEOUT_NS: u64 = 60 * 1_000_000_000
+
+/// How to start the T3 Code thread that fixes the parser.
+pub struct Fixer {
+    /// The `t3` command.
+    pub t3: str,
+    /// The OpenUsage checkout. None turns self-healing off.
+    pub repo: Option<str>,
+    /// The commit the fix worktree starts from. It must hold the installed bridge's source.
+    pub base: str,
+}
+
+/// `serverVersion` from T3 Code's `server-runtime.json`, or `unknown`.
+pub fn t3_version(runtime_file: str) -> str needs { std.sys.Fs } {
+    try {
+        let json = std.sys.Fs.read_text(runtime_file)?
+        std.json.Cursor.new(json).field("serverVersion")?.as_str()?
+    } catch {
+        std.sys.IoError { .. } => "unknown",
+        std.Malformed { .. } => "unknown",
+        std.json.Bad { .. } => "unknown",
+    }
+}
+
+/// Reports a format change: starts a T3 Code thread that fixes the parser once per installed build, or,
+/// with self-healing off, logs it once per T3 Code version.
+/// A failed start is not retried, so a broken setup can't start a thread every minute.
+pub fn report_drift(drift: Drift, state_dir: str, version: str, fixer: Fixer) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let reported_path = std.path.join(state_dir, if fixer.repo.is_some() { REPORTED_FILE } else { LOGGED_FILE })
+    let reported = read_optional(reported_path) catch {
+        CannotRead { detail } => {
+            std.sys.Stdio.eprintln("cannot read $reported_path: $detail")
+            return 1
+        },
+    }
+    let key = if fixer.repo.is_some() { fixer.base.clone() } else { version.clone() }
+    let already = reported ?? ""
+    for line in already.lines_views() {
+        if line == key { return 0 }
+    }
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.write_text(reported_path, "$already$key\n")?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("cannot write $reported_path: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    let problem = "T3 Code $version changed its log format: ${drift.describe()}."
+    let .Some(repo) = fixer.repo else {
+        std.sys.Stdio.eprintln("$problem Self-healing is off: pass --repo with the OpenUsage checkout.")
+        return 1
+    }
+    start_fix_thread(fixer.t3, repo, fixer.base, drift, version, problem)
+}
+
+priv fn start_fix_thread(t3: str, repo: str, base: str, drift: Drift, version: str, problem: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let cmd = std.sys.command(t3)
+    for a in ["thread", "start", repo.clone(), fix_prompt(drift, version, base, repo), "--worktree", base.clone(), "--title", fix_title(version), "--branch", fix_branch(base)] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, T3_TIMEOUT_NS)
+    let output = std.sys.Process.run_status(cmd) catch {
+        e => {
+            std.sys.Stdio.eprintln("$problem Cannot run $t3: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    if !(output.status is .Code { code: 0 }) || output.timed_out {
+        std.sys.Stdio.eprintln("$problem `t3 thread start` failed (${exit_text(output)}): ${output.stderr.trim()}")
+        return 1
+    }
+    std.sys.Stdio.eprintln("$problem Started T3 Code thread ${output.stdout.trim()} to fix the parser.")
+    0
+}
+
+priv fn exit_text(output: std.sys.Output) -> str {
+    if output.timed_out { return "timed out" }
+    match output.status {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown exit",
+    }
+}
+
+priv struct CannotRead {
+    detail: str,
+}
+
+/// The file's text, or None when it does not exist.
+priv fn read_optional(file: str) -> Option<str> needs { std.sys.Fs } fails { CannotRead } {
+    try {
+        .Some(std.sys.Fs.read_text(file)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, .. } => fail CannotRead { detail: std.text.show(kind) },
+        std.Malformed { .. } => fail CannotRead { detail: "not UTF-8" },
+    }
+}

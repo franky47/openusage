@@ -1,0 +1,127 @@
+namespace t3_usage_bridge
+
+priv const LIMITS_URL: str = "http://127.0.0.1:6736/v1/limits/claude"
+
+priv fn fixture_args(dry_run: bool) -> Args {
+    Args { logs: .Some("fixtures"), url: "http://127.0.0.1:6736", dry_run, state: .None, repo: .None, t3: .None, base: "HEAD" }
+}
+
+priv fn limits_route() -> http.StubMatch {
+    http.StubMatch.Url(LIMITS_URL)
+}
+
+test "posts the newest readings and logs the reply" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, limits_route(), 200, r#"{"applied":["weekly"],"ignored":["fable"]}"#)
+        assert run(fixture_args(false), .None, 0) == 0
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].method == .Post
+        assert requests[0].url == LIMITS_URL
+        assert requests[0].body is .Json { data } && data.contains(r#""weekly":{"used":4,"#)
+            && data.contains(r#""observedAt":"2026-12-24T20:54:52.265Z""#)
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log == "posted weekly=4 fable=3 (applied: weekly; ignored: fable)\n"
+    }
+}
+
+test "a reply that applied nothing logs nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, limits_route(), 200, r#"{"applied":[],"ignored":["fable","weekly"]}"#)
+        assert run(fixture_args(false), .None, 0) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "an error reply exits non-zero with its status and code" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Post, limits_route(), 409, r#"{"error":"no_snapshot"}"#)
+        assert run(fixture_args(false), .None, 0) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("OpenUsage refused the limits: HTTP 409 no_snapshot\n")
+    }
+}
+
+test "a refused connection means OpenUsage is not running, which needs no log" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(.Post, limits_route(), .Connect { detail: "connect: 127.0.0.1:6736: Connection refused" })
+        assert run(fixture_args(false), .None, 0) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "other transport failures exit non-zero" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(.Post, limits_route(), .Timeout { phase: .Total })
+        assert run(fixture_args(false), .None, 0) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot post to $LIMITS_URL")
+    }
+}
+
+test "a dry run prints the body and sends nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert run(fixture_args(true), .None, 0) == 0
+        assert http.ClientStubCtrl.request_count() == 0
+        let printed = std.sys.Stdio.Capture.stdout_text()?
+        assert printed.contains("\"source\": \"t3code\"") && printed.contains("\"weekly\": {")
+        assert std.sys.Stdio.Capture.stderr_text()? == "skipped 2 unreadable rate_limit_event lines\n"
+    }
+}
+
+test "no recent events post nothing and log nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert run(fixture_args(false), .None, std.i64.MAX) == 0
+        assert http.ClientStubCtrl.request_count() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "an unreadable logs folder exits non-zero" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let args = Args { logs: .Some("fixtures/missing"), ..fixture_args(false) }
+        assert run(args, .None, 0) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("cannot read the T3 Code logs in fixtures/missing")
+    }
+}
+
+test "the default logs folder is under HOME" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let args = Args { logs: .None, ..fixture_args(false) }
+        assert run(args, .Some("/nonexistent-home"), 0) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/nonexistent-home/.t3/userdata/logs/provider")
+        assert run(args, .None, 0) == 1
+    }
+}
+
+test "the flags parse" {
+    let args = cli.parse<Args>(["--logs", "/tmp/logs", "--url", "http://127.0.0.1:9", "--dry-run"])?
+    assert args.logs == .Some("/tmp/logs") && args.url == "http://127.0.0.1:9" && args.dry_run
+    let defaults = cli.parse<Args>([])?
+    assert defaults.logs == .None && defaults.url == "http://127.0.0.1:6736" && !defaults.dry_run
+}
+
+priv const CHANGED_FORMAT_LOG: str = "[2026-12-24T10:01:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"limits\":{}}}}\n[2026-12-24T10:02:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"limits\":{}}}}\n"
+
+test "a changed log format starts one fix thread" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/home/.t3/userdata/logs/provider")?
+        std.sys.write_text("/home/.t3/userdata/logs/provider/events.a.log", CHANGED_FORMAT_LOG)?
+        std.sys.write_text("/home/.t3/userdata/server-runtime.json", r#"{"serverVersion":"9.9"}"#)?
+        let args = Args { logs: .None, state: .Some("/state"), repo: .Some("/repo"), t3: .Some("./fixtures/bin/fake-t3"), base: "abc123", ..fixture_args(false) }
+        assert run(args, .Some("/home"), 0) == 0
+        assert run(args, .Some("/home"), 0) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "T3 Code 9.9 changed its log format: the newest rate_limit_event lines no longer parse, or have windows the bridge doesn't know. Started T3 Code thread thread-in-/repo-from-abc123 to fix the parser.\n"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a dry run prints a changed log format and reports nothing" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.write_text("/logs/events.a.log", CHANGED_FORMAT_LOG)?
+        let args = Args { logs: .Some("/logs"), ..fixture_args(true) }
+        assert run(args, .None, 0) == 1
+        assert http.ClientStubCtrl.request_count() == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("T3 Code unknown changed its log format: the newest rate_limit_event lines no longer parse, or have windows the bridge doesn't know.\n")
+        assert !std.sys.Fs.exists("/state")?
+    }
+}

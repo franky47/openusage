@@ -1,0 +1,164 @@
+namespace t3_usage_bridge
+
+/// The OpenUsage Claude resources a rate-limit event can fill.
+@derive(Copy, std.Eq, std.Show)
+pub enum Resource {
+    Session,
+    Weekly,
+    Fable,
+}
+
+pub const RESOURCES: [Resource; 3] = [Resource.Session, Resource.Weekly, Resource.Fable]
+
+pub fn Resource.key(r: Resource) -> str {
+    match r {
+        .Session => "session",
+        .Weekly => "weekly",
+        .Fable => "fable",
+    }
+}
+
+pub fn Resource.window_seconds(r: Resource) -> u64 {
+    match r {
+        .Session => 18_000,
+        .Weekly | .Fable => 604_800,
+    }
+}
+
+/// One resource's usage as one event reported it.
+@derive(Copy, std.Eq, std.Show)
+pub struct Reading {
+    pub resource: Resource,
+    pub used_percent: f64,
+    pub resets_at_secs: i64,
+    pub observed_ns: i64,
+}
+
+/// A rate-limit line that is truncated, malformed or not in the expected shape.
+@derive(Copy, std.Eq, std.Show)
+pub struct Unreadable {}
+
+pub const RATE_LIMIT_MARKER: str = "\"type\":\"rate_limit_event\""
+
+pub fn is_rate_limit_line(line: str) -> bool {
+    line.contains(RATE_LIMIT_MARKER)
+}
+
+/// The readings in one `[<ISO time>] NTIVE: <json>` rate-limit line. None for an event that carries only a status.
+pub fn parse_line(line: str) -> Vec<Reading> fails { Unreadable } {
+    try {
+        parse_line_parts(line)?
+    } catch {
+        std.json.Bad { .. } => fail Unreadable {},
+        std.Malformed { .. } => fail Unreadable {},
+        NotFound { .. } => fail Unreadable {},
+    }
+}
+
+priv fn parse_line_parts(line: str) -> Vec<Reading> fails { std.json.Bad, std.Malformed, NotFound } {
+    if !line.starts_with("[") { fail NotFound {} }
+    let time_end = line.find("]")?
+    let observed_ns = std.time.parse_rfc3339(line[1..time_end])?.ns
+    let json: view str = line[line.find_from("{", time_end)?..]
+    let whole = std.json.Cursor.new(json)
+    whole.skip_value()?
+    let info = std.json.Cursor.new(json).field("event")?.field("payload")?.field("rate_limit_info")?
+    if info.opt_field("unifiedWindows")?.is_none() && info.opt_field("usageScopes")?.is_none() { return [] }
+    let windows = info.field("unifiedWindows")?
+    let readings: Vec<Reading> = []
+    for resource in RESOURCES {
+        let found = match resource {
+            .Session => window_usage(windows, "five_hour")?,
+            .Weekly => window_usage(windows, "seven_day")?,
+            .Fable => fable_usage(windows, info)?,
+        }
+        if found is .Some(usage) {
+            readings.push(Reading { resource, used_percent: usage.0 * 100.0, resets_at_secs: usage.1, observed_ns })
+        }
+    }
+    if readings.is_empty() { fail NotFound {} }
+    readings
+}
+
+/// `(utilization, resetsAt)` of `unifiedWindows.<key>`, if the event has that window.
+priv fn window_usage(windows: std.json.Cursor, key: str) -> Option<(f64, i64)> fails { std.json.Bad } {
+    let .Some(w) = windows.opt_field(key)? else { return .None }
+    .Some((w.field("utilization")?.as_f64()?, w.field("resetsAt")?.as_i64()?))
+}
+
+/// `seven_day_overage_included`, else the single usage scope.
+priv fn fable_usage(windows: std.json.Cursor, info: std.json.Cursor) -> Option<(f64, i64)> fails { std.json.Bad } {
+    if window_usage(windows, "seven_day_overage_included")? is .Some(usage) { return .Some(usage) }
+    single_scope_usage(info)?
+}
+
+/// The usage of the one `usageScopes` entry (`claimed`, or the only entry in `others`).
+/// None when there is no entry, or more than one.
+priv fn single_scope_usage(info: std.json.Cursor) -> Option<(f64, i64)> fails { std.json.Bad } {
+    let .Some(scopes) = info.opt_field("usageScopes")? else { return .None }
+    let count: u64 = 0
+    let usage: Option<(f64, i64)> = .None
+    if scopes.opt_field("claimed")? is .Some(claimed) {
+        count += 1
+        usage = .Some(scope_usage(claimed)?)
+    }
+    if scopes.opt_field("others")? is .Some(others) {
+        let fields = others
+        while fields.next_field()? is .Some(entry) {
+            count += 1
+            usage = .Some(scope_usage(entry.value)?)
+        }
+    }
+    if count == 1 { usage } else { .None }
+}
+
+priv fn scope_usage(scope: std.json.Cursor) -> (f64, i64) fails { std.json.Bad } {
+    (scope.field("utilization")?.as_f64()?, scope.field("resets_at")?.as_i64()?)
+}
+
+/// A line with the rate-limit marker inside another event, such as a tool's input: its payload has another type.
+pub fn is_other_event(line: str) -> bool {
+    try {
+        let json: view str = line[line.find("{")?..]
+        let kind = std.json.Cursor.new(json).field("event")?.field("payload")?.opt_str("type")?
+        kind is .Some(k) && k != "rate_limit_event"
+    } catch {
+        std.json.Bad { .. } => false,
+        NotFound { .. } => false,
+    }
+}
+
+/// The time at the start of a `[<ISO time>] …` log line.
+pub fn line_time_ns(line: str) -> Option<i64> {
+    try {
+        if !line.starts_with("[") { return .None }
+        .Some(std.time.parse_rfc3339(line[1..line.find("]")?])?.ns)
+    } catch {
+        std.Malformed { .. } => .None,
+        NotFound { .. } => .None,
+    }
+}
+
+/// The windows the bridge reads, and the per-model ones it leaves out on purpose.
+priv fn is_known_window(key: str) -> bool {
+    key == "five_hour" || key == "seven_day" || key == "seven_day_overage_included" || key == "seven_day_opus"
+        || key == "seven_day_sonnet"
+}
+
+/// A rate-limit event with a window the bridge doesn't know, such as a renamed one: that limit stops updating.
+pub fn has_unknown_window(line: str) -> bool {
+    try {
+        let json: view str = line[line.find("{")?..]
+        let .Some(windows) = std.json.Cursor.new(json).field("event")?.field("payload")?.field("rate_limit_info")?.opt_field("unifiedWindows")? else {
+            return false
+        }
+        let fields = windows
+        while fields.next_field()? is .Some(entry) {
+            if !is_known_window(std.text.from_utf8_lossy(entry.key_raw)) { return true }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false,
+        NotFound { .. } => false,
+    }
+}

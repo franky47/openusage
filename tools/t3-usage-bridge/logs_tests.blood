@@ -1,0 +1,51 @@
+namespace t3_usage_bridge
+
+test "event logs and their rotated copies are read, other files are not" {
+    assert is_event_log("events.3ad48961-4d37-4bdd-bd48-1b005f05c7e1.log")
+    assert is_event_log("events.3ad48961-4d37-4bdd-bd48-1b005f05c7e1.log.2")
+    assert !is_event_log("server.log")
+    assert !is_event_log("events.lock")
+}
+
+test "the mixed fixture yields one event and two unreadable lines" {
+    provide { std.sys.Host } {
+        let scan = Scan {}
+        scan_text(std.sys.Fs.read_text("fixtures/events.mixed.log")?, 0, mut scan)
+        assert scan.unreadable == 2
+        assert scan.readings.len() == 2
+    }
+}
+
+test "the fixtures folder scans every event log in it" {
+    provide { std.sys.Host } {
+        let scan = scan_logs("fixtures", 0)?
+        assert scan.unreadable == 2
+        assert scan.readings.len() == 2 + 4 + 2
+    }
+}
+
+test "logs changed before the cutoff are skipped" {
+    provide { std.sys.Host } {
+        let scan = scan_logs("fixtures", std.i64.MAX)?
+        assert scan.readings.is_empty() && scan.unreadable == 0
+    }
+}
+
+test "a missing logs folder fails" {
+    provide { std.sys.Host } {
+        let failed = try { scan_logs("fixtures/missing", 0)? } catch { std.sys.IoError { .. } => Scan { unreadable: 99 } }
+        assert failed.unreadable == 99
+    }
+}
+
+test "a tail starts at the first whole line" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("t3-usage-bridge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("events.a.log")?
+        std.sys.write_text(path, "first line\nsecond line\nthird\n")?
+        assert read_tail(path, 1024)? == "first line\nsecond line\nthird\n"
+        assert read_tail(path, 15)? == "third\n"
+        assert read_tail(path, 4)? == ""
+    }
+}

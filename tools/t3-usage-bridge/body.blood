@@ -1,0 +1,49 @@
+namespace t3_usage_bridge
+
+priv const NS_PER_SEC: i64 = 1_000_000_000
+priv const NS_PER_MS: u32 = 1_000_000
+
+/// `2026-12-29T04:00:00.000Z`: UTC, always with milliseconds.
+pub fn iso_millis(ns: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns })
+    let millis = (dt.time.nano / NS_PER_MS).to_u64()
+    let out = std.time.format_civil(dt, "%FT%T.")
+    if millis < 100 { out.push("0") }
+    if millis < 10 { out.push("0") }
+    out.push_u64(millis)
+    out.push("Z")
+    out
+}
+
+/// A percent rounded to two decimals, without trailing zeros: `85`, `84.5`, `0.25`.
+pub fn format_percent(percent: f64) -> str {
+    let hundredths = (percent * 100.0).round().to_u64()
+    let out = ""
+    out.push_u64(hundredths / 100)
+    let fraction = hundredths % 100
+    if fraction == 0 { return out }
+    out.push(".")
+    if fraction < 10 { out.push("0") }
+    if fraction % 10 == 0 { out.push_u64(fraction / 10) } else { out.push_u64(fraction) }
+    out
+}
+
+/// The `POST /v1/limits/claude` JSON body for `readings`.
+pub fn request_body(readings: [Reading]) -> str {
+    let resources: Vec<str> = []
+    for r in readings {
+        let resets_at = iso_millis(r.resets_at_secs * NS_PER_SEC)
+        let observed_at = iso_millis(r.observed_ns)
+        resources.push(
+            "\"${r.resource.key()}\":{\"used\":${format_percent(r.used_percent)},\"limit\":100,\"resetsAt\":\"$resets_at\",\"windowSeconds\":${r.resource.window_seconds()},\"observedAt\":\"$observed_at\"}",
+        )
+    }
+    "{\"source\":\"t3code\",\"resources\":{${std.text.join(resources, ",")}}}"
+}
+
+/// `weekly=85 fable=71`
+pub fn describe(readings: [Reading]) -> str {
+    let parts: Vec<str> = []
+    for r in readings { parts.push("${r.resource.key()}=${format_percent(r.used_percent)}") }
+    std.text.join(parts, " ")
+}

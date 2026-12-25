@@ -1,0 +1,22 @@
+namespace t3_usage_bridge
+
+/// One reading per resource: its newest event.
+pub fn latest_readings(readings: [Reading]) -> Vec<Reading> {
+    let merged: Vec<Reading> = []
+    for resource in RESOURCES {
+        if latest_reading(readings, resource) is .Some(reading) { merged.push(reading) }
+    }
+    merged
+}
+
+priv fn latest_reading(readings: [Reading], resource: Resource) -> Option<Reading> {
+    let newest: Option<Reading> = .None
+    for r in readings {
+        let newer = match newest {
+            .Some(n) => r.observed_ns > n.observed_ns,
+            .None => true,
+        }
+        if r.resource == resource && newer { newest = .Some(r) }
+    }
+    newest
+}

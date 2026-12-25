@@ -1,0 +1,77 @@
+namespace t3_usage_bridge
+
+priv const FAKE_T3: str = "./fixtures/bin/fake-t3"
+
+test "the T3 Code version comes from server-runtime.json" {
+    provide { std.sys.MemFs } {
+        let runtime = "/server-runtime.json"
+        assert t3_version(runtime) == "unknown"
+        std.sys.write_text(runtime, r#"{"serverVersion":"0.1.18-nightly","port":3773}"#)?
+        assert t3_version(runtime) == "0.1.18-nightly"
+        std.sys.write_text(runtime, "{not json")?
+        assert t3_version(runtime) == "unknown"
+    }
+}
+
+test "without a checkout the change is logged once per version, and turning self-healing on still fixes it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let state = "/state"
+        let fixer = Fixer { t3: FAKE_T3, repo: .None, base: "HEAD" }
+        assert report_drift(.UnreadableLines, state, "1.0", fixer) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("T3 Code 1.0 changed its log format: the newest rate_limit_event lines no longer parse, or have windows the bridge doesn't know. Self-healing is off")
+        assert report_drift(.UnreadableLines, state, "1.0", fixer) == 0
+        assert report_drift(.NoRateLimitLines, state, "1.1", fixer) == 1
+        assert std.sys.Fs.read_text(std.path.join(state, LOGGED_FILE))? == "1.0\n1.1\n"
+        let healing = Fixer { t3: FAKE_T3, repo: .Some("/repo"), base: "abc123" }
+        assert report_drift(.UnreadableLines, state, "1.0", healing) == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("Started T3 Code thread thread-in-/repo-from-abc123 to fix the parser.\n")
+    }
+}
+
+test "a T3 Code thread starts once per version" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let fixer = Fixer { t3: FAKE_T3, repo: .Some("/repo"), base: "abc123" }
+        assert report_drift(.NoRateLimitLines, "/state", "2.0", fixer) == 0
+        assert report_drift(.NoRateLimitLines, "/state", "2.0", fixer) == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == "T3 Code 2.0 changed its log format: Claude finished turns, but no line has a rate_limit_event. Started T3 Code thread thread-in-/repo-from-abc123 to fix the parser.\n"
+    }
+}
+
+test "a failed start is logged and not retried" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let fixer = Fixer { t3: "./fixtures/bin/t3-down", repo: .Some("/repo"), base: "abc123" }
+        assert report_drift(.UnreadableLines, "/state", "3.0", fixer) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("`t3 thread start` failed (exit 1): T3 Code is not running\n")
+        assert report_drift(.UnreadableLines, "/state", "3.0", fixer) == 0
+    }
+}
+
+test "a missing t3 command is logged" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let fixer = Fixer { t3: "./fixtures/bin/missing", repo: .Some("/repo"), base: "abc123" }
+        assert report_drift(.UnreadableLines, "/state", "4.0", fixer) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("T3 Code 4.0 changed its log format")
+    }
+}
+
+test "the fix prompt names the version, the problem and the guard rails" {
+    let prompt = fix_prompt(.UnreadableLines, "5.0", "abc123", "/repo")
+    assert prompt.contains("built from commit abc123") && prompt.contains("~/.blood/bin/blood") && prompt.contains("main checkout (/repo)")
+    assert prompt.contains("merge --ff-only") && prompt.contains("Do not push") && prompt.contains("at most 5 rounds")
+    assert fix_branch("0123456789abcdef") == "t3-usage-bridge/fix-0123456789ab" && fix_branch("abc") == "t3-usage-bridge/fix-abc"
+    assert prompt.starts_with("T3 Code 5.0 changed the format of its provider logs: the newest rate_limit_event lines no longer parse, or have windows the bridge doesn't know.")
+    assert fix_title("5.0") == "Fix the T3 usage bridge parser for T3 Code 5.0"
+}
+
+test "a new T3 Code version starts no second thread for the same build" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let build = Fixer { t3: FAKE_T3, repo: .Some("/repo"), base: "abc123" }
+        assert report_drift(.UnreadableLines, "/state", "0.1.18-nightly.1", build) == 0
+        assert report_drift(.UnreadableLines, "/state", "0.1.18-nightly.2", build) == 0
+        let next_build = Fixer { t3: FAKE_T3, repo: .Some("/repo"), base: "def456" }
+        assert report_drift(.UnreadableLines, "/state", "0.1.18-nightly.2", next_build) == 0
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("thread-in-/repo-from-abc123") && log.contains("thread-in-/repo-from-def456")
+        assert std.sys.Fs.read_text(std.path.join("/state", REPORTED_FILE))? == "abc123\ndef456\n"
+    }
+}

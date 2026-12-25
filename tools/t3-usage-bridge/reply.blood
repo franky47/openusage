@@ -1,0 +1,44 @@
+namespace t3_usage_bridge
+
+/// What OpenUsage answered to a posted body.
+@derive(std.Eq, std.Show)
+pub enum Reply {
+    /// `ignored` lists resources OpenUsage already shows something newer for.
+    Posted { applied: Vec<str>, ignored: Vec<str> },
+    Refused { status: u16, code: str },
+}
+
+pub fn parse_reply(status: u16, body: [u8]) -> Reply {
+    if status != 200 {
+        let code = (std.json.Cursor.new(body).opt_str("error") catch { std.json.Bad { .. } => .None }) ?? "no error code"
+        return .Refused { status, code }
+    }
+    try {
+        let reply = std.json.Cursor.new(body)
+        Reply.Posted { applied: string_list(reply.field("applied")?)?, ignored: string_list(reply.field("ignored")?)? }
+    } catch {
+        std.json.Bad { .. } => .Refused { status, code: "unreadable reply" },
+    }
+}
+
+priv fn string_list(array: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let items: Vec<str> = []
+    let elems = array
+    while elems.next_elem()? is .Some(item) { items.push(item.as_str()?) }
+    items
+}
+
+/// The log line for the reply to posting `readings`. None when nothing changed: launchd runs this
+/// every minute, so a repeat of known readings stays out of the log.
+pub fn Reply.summary(reply: Reply, readings: [Reading]) -> Option<str> {
+    match reply {
+        .Posted { applied, .. } if applied.is_empty() => .None,
+        .Posted { applied, ignored } =>
+            .Some("posted ${describe(readings)} (applied: ${key_list(applied)}; ignored: ${key_list(ignored)})"),
+        .Refused { status, code } => .Some("OpenUsage refused the limits: HTTP $status $code"),
+    }
+}
+
+priv fn key_list(keys: Vec<str>) -> str {
+    if keys.is_empty() { "none" } else { std.text.join(keys, ", ") }
+}

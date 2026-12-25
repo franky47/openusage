@@ -1,0 +1,38 @@
+namespace t3_usage_bridge
+
+priv fn posted_readings() -> Vec<Reading> {
+    [
+        Reading { resource: .Weekly, used_percent: 85.0, resets_at_secs: 0, observed_ns: 0 },
+        Reading { resource: .Fable, used_percent: 71.0, resets_at_secs: 0, observed_ns: 0 },
+    ]
+}
+
+test "a 200 reply lists applied and ignored resources" {
+    let reply = parse_reply(200, r#"{"applied":["weekly"],"ignored":["fable"]}"#)
+    assert reply == .Posted { applied: ["weekly"], ignored: ["fable"] }
+    assert reply.summary(posted_readings()) == .Some("posted weekly=85 fable=71 (applied: weekly; ignored: fable)")
+}
+
+test "a reply that applied nothing has no summary" {
+    assert parse_reply(200, r#"{"applied":[],"ignored":["weekly"]}"#).summary(posted_readings()) == .None
+}
+
+test "empty lists read as none" {
+    let reply = parse_reply(200, r#"{"applied":["fable","weekly"],"ignored":[]}"#)
+    assert reply.summary(posted_readings()) == .Some("posted weekly=85 fable=71 (applied: fable, weekly; ignored: none)")
+}
+
+test "an error reply keeps its status and code" {
+    let reply = parse_reply(409, r#"{"error":"no_snapshot"}"#)
+    assert reply == .Refused { status: 409, code: "no_snapshot" }
+    assert reply.summary(posted_readings()) == .Some("OpenUsage refused the limits: HTTP 409 no_snapshot")
+    assert parse_reply(405, r#"{"error":"method_not_allowed"}"#) == .Refused { status: 405, code: "method_not_allowed" }
+}
+
+test "an error reply without a code still names its status" {
+    assert parse_reply(502, "Bad Gateway") == .Refused { status: 502, code: "no error code" }
+}
+
+test "a 200 reply that is not the expected JSON is refused" {
+    assert parse_reply(200, "{\"applied\":") == .Refused { status: 200, code: "unreadable reply" }
+}

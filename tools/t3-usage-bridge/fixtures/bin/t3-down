@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stands in for `t3` in tests when T3 Code is not running.
+echo "T3 Code is not running" >&2
+exit 1

@@ -1,0 +1,119 @@
+namespace t3_usage_bridge
+
+/// Posts the Claude limits T3 Code logged to the OpenUsage app.
+@derive(cli.Command)
+@cli.Command(name: "t3-usage-bridge")
+pub struct Args {
+    @cli.Command(value_name: "DIR", help: "T3 Code provider logs (default: ~/.t3/userdata/logs/provider)")
+    logs: Option<str>,
+    @cli.Command(value_name: "URL", help: "OpenUsage local API", default: "http://127.0.0.1:6736")
+    url: str,
+    @cli.Command(value_name: "DIR", help: "Where the self-healing setup lives (default: ~/Library/Application Support/t3-usage-bridge)")
+    state: Option<str>,
+    @cli.Command(value_name: "DIR", help: "The OpenUsage checkout where T3 Code fixes the parser when the log format changes (default: self-healing off)")
+    repo: Option<str>,
+    @cli.Command(value_name: "PATH", help: "The t3 command (default: ~/.t3/bin/t3)")
+    t3: Option<str>,
+    @cli.Command(value_name: "REF", help: "The commit the fix thread starts from (default: HEAD of --repo)", default: "HEAD")
+    base: str,
+    @cli.Command(help: "Print the JSON body and send nothing")
+    dry_run: bool,
+}
+
+priv const LOGS_UNDER_HOME: str = ".t3/userdata/logs/provider"
+priv const STATE_UNDER_HOME: str = "Library/Application Support/t3-usage-bridge"
+priv const RUNTIME_UNDER_HOME: str = ".t3/userdata/server-runtime.json"
+priv const T3_UNDER_HOME: str = ".t3/bin/t3"
+
+priv const POST_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, total_ms: 10_000 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let args = cli.parse<Args>(std.os.args()) catch { usage => return cli.report(move usage) }
+        run(args, std.sys.Env.var("HOME"), std.time.wall_ns())
+    }
+}
+
+/// Reads the logs, posts the newest readings, and returns the exit status.
+pub fn run(args: Args, home: Option<str>, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, http.Client } {
+    let logs = match args.logs {
+        .Some(dir) => dir,
+        .None => {
+            let .Some(home_dir) = home else {
+                std.sys.Stdio.eprintln("HOME is not set; pass --logs DIR")
+                return 1
+            }
+            std.path.join(home_dir, LOGS_UNDER_HOME)
+        },
+    }
+    let scan = scan_logs(logs, now_ns - RECENT_NS) catch {
+        e => {
+            std.sys.Stdio.eprintln("cannot read the T3 Code logs in $logs: ${std.text.show(e)}")
+            return 1
+        },
+    }
+    if args.dry_run && scan.unreadable > 0 {
+        std.sys.Stdio.eprintln("skipped ${scan.unreadable} unreadable rate_limit_event lines")
+    }
+    let posted = send_readings(args, latest_readings(scan.readings))
+    let checked = match detect_drift(scan) {
+        .Some(drift) => handle_drift(args, home, drift),
+        .None => 0,
+    }
+    std.num.max(posted, checked)
+}
+
+priv fn send_readings(args: Args, readings: Vec<Reading>) -> u8 needs { std.sys.Stdio, http.Client } {
+    if readings.is_empty() { return 0 }
+    let body = request_body(readings)
+    if args.dry_run {
+        std.sys.Stdio.write_out("${std.json.format_pretty(body) ?? body}\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    post(args.url, body, readings)
+}
+
+priv fn handle_drift(args: Args, home: Option<str>, drift: Drift) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let version = match home {
+        .Some(home_dir) => t3_version(std.path.join(home_dir, RUNTIME_UNDER_HOME)),
+        .None => "unknown",
+    }
+    if args.dry_run {
+        std.sys.Stdio.eprintln("T3 Code $version changed its log format: ${drift.describe()}.")
+        return 1
+    }
+    let state_dir = match (args.state, home) {
+        (.Some(dir), _) => dir,
+        (.None, .Some(home_dir)) => std.path.join(home_dir, STATE_UNDER_HOME),
+        (.None, .None) => {
+            std.sys.Stdio.eprintln("T3 Code changed its log format, and HOME is not set; pass --state DIR")
+            return 1
+        },
+    }
+    let t3 = match (args.t3, home) {
+        (.Some(path), _) => path,
+        (.None, .Some(home_dir)) => std.path.join(home_dir, T3_UNDER_HOME),
+        (.None, .None) => "t3",
+    }
+    report_drift(drift, state_dir, version, Fixer { t3: t3.clone(), repo: args.repo.clone(), base: args.base.clone() })
+}
+
+priv fn post(base_url: str, body: str, readings: [Reading]) -> u8 needs { std.sys.Stdio, http.Client } {
+    let url = "$base_url/v1/limits/claude"
+    let request = http.ClientRequest.post(url).with_json_body(body).with_timeout(POST_TIMEOUT)
+    let response = http.Client.execute(request) catch {
+        e => {
+            if is_not_running(e) { return 0 }
+            std.sys.Stdio.eprintln("cannot post to $url: ${e.describe()}")
+            return 1
+        },
+    }
+    let reply = parse_reply(response.status, response.body)
+    if reply.summary(readings) is .Some(line) { std.sys.Stdio.eprintln(line) }
+    if reply is .Posted { .. } { 0 } else { 1 }
+}
+
+/// Nothing listens on the port: the app is closed, which is normal and needs no log line.
+priv fn is_not_running(e: http.ClientError) -> bool {
+    e is .Request { kind: .Connect { detail }, .. } && detail.contains("Connection refused")
+}

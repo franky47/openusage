@@ -1,0 +1,70 @@
+namespace t3_usage_bridge
+
+priv fn fixture_lines(name: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/$name")?.lines()
+}
+
+priv fn ns_of(iso: str) -> i64 fails { std.Malformed } {
+    std.time.parse_rfc3339(iso)?.ns
+}
+
+priv fn synthetic_line(rate_limit_info: str) -> str {
+    "[2026-12-24T10:00:00.000Z] NTIVE: {\"event\":{\"payload\":{\"type\":\"rate_limit_event\",\"rate_limit_info\":$rate_limit_info}}}"
+}
+
+test "a rejected weekly event maps to weekly and to fable through its only scope" {
+    provide { std.sys.Host } {
+        let lines = fixture_lines("events.rejected.log")?
+        let readings = parse_line(lines[0])?
+        let observed_ns = ns_of("2026-12-24T19:15:03.124Z")?
+        assert readings.len() == 2
+        assert readings[0] == Reading { resource: .Weekly, used_percent: 100.0, resets_at_secs: 1798516800, observed_ns }
+        assert readings[1].resource == .Fable
+        assert readings[1].used_percent > 87.99 && readings[1].used_percent < 88.01
+    }
+}
+
+test "seven_day_overage_included wins over the claimed scope for fable" {
+    let line = synthetic_line(r#"{"unifiedWindows":{"seven_day_overage_included":{"utilization":0.5,"resetsAt":1}},"usageScopes":{"claimed":{"utilization":0.9,"resets_at":2},"others":{}}}"#)
+    let readings = parse_line(line)?
+    assert readings.len() == 1
+    assert readings[0].resource == .Fable && readings[0].used_percent == 50.0 && readings[0].resets_at_secs == 1
+}
+
+test "the claimed scope is fable when the overage window is missing" {
+    let line = synthetic_line(r#"{"unifiedWindows":{},"usageScopes":{"claimed":{"utilization":0.25,"resets_at":7},"others":{}}}"#)
+    let readings = parse_line(line)?
+    assert readings.len() == 1
+    assert readings[0].resource == .Fable && readings[0].used_percent == 25.0 && readings[0].resets_at_secs == 7
+}
+
+test "fable is left out when there is more than one scope" {
+    let line = synthetic_line(r#"{"unifiedWindows":{"seven_day":{"utilization":0.1,"resetsAt":1}},"usageScopes":{"others":{"a":{"utilization":0.2,"resets_at":1},"b":{"utilization":0.3,"resets_at":1}}}}"#)
+    let readings = parse_line(line)?
+    assert readings.len() == 1
+    assert readings[0].resource == .Weekly
+}
+
+test "fable is left out when there is no scope" {
+    let line = synthetic_line(r#"{"unifiedWindows":{"seven_day":{"utilization":0.1,"resetsAt":1}},"usageScopes":{"others":{}}}"#)
+    assert parse_line(line)?.len() == 1
+}
+
+test "five_hour maps to session and other windows are ignored" {
+    let line = synthetic_line(r#"{"unifiedWindows":{"five_hour":{"utilization":0.42,"resetsAt":9},"seven_day_opus":{"utilization":0.9,"resetsAt":9}}}"#)
+    let readings = parse_line(line)?
+    assert readings.len() == 1
+    assert readings[0].resource == .Session && readings[0].resets_at_secs == 9
+    assert readings[0].resource.window_seconds() == 18_000
+}
+
+test "truncated and broken rate-limit lines are unreadable" {
+    provide { std.sys.Host } {
+        let lines = fixture_lines("events.mixed.log")?
+        assert !is_rate_limit_line(lines[0])
+        assert is_rate_limit_line(lines[1]) && is_rate_limit_line(lines[2])
+        assert (parse_line(lines[1]) catch { Unreadable {} => [] }).is_empty()
+        assert (parse_line(lines[2]) catch { Unreadable {} => [] }).is_empty()
+        assert parse_line(lines[3])?.len() == 2
+    }
+}

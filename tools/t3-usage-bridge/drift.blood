@@ -1,0 +1,37 @@
+namespace t3_usage_bridge
+
+/// The signs that T3 Code changed its log format.
+@derive(Copy, std.Eq, std.Show)
+pub enum Drift {
+    /// The newest rate-limit lines no longer parse, or have a window the bridge doesn't know.
+    UnreadableLines,
+    /// Claude finishes turns, but no line carries the rate-limit marker any more.
+    NoRateLimitLines,
+}
+
+/// A line cut off as T3 Code writes it is unreadable once; two in a row are not a coincidence.
+pub const UNREADABLE_RUN_FOR_DRIFT: u64 = 2
+
+/// Claude doesn't send a rate-limit event with every turn: real logs show up to 18 turns in a row without one.
+/// 50 turns without any means the marker changed.
+pub const TURNS_FOR_DRIFT: u64 = 50
+
+pub fn Drift.key(d: Drift) -> str {
+    match d {
+        .UnreadableLines => "unreadable_lines",
+        .NoRateLimitLines => "no_rate_limit_lines",
+    }
+}
+
+pub fn Drift.describe(d: Drift) -> str {
+    match d {
+        .UnreadableLines => "the newest rate_limit_event lines no longer parse, or have windows the bridge doesn't know",
+        .NoRateLimitLines => "Claude finished turns, but no line has a rate_limit_event",
+    }
+}
+
+pub fn detect_drift(scan: Scan) -> Option<Drift> {
+    if scan.newest_unreadable_run() >= UNREADABLE_RUN_FOR_DRIFT { return .Some(.UnreadableLines) }
+    if scan.rate_limit_lines == 0 && scan.claude_turns >= TURNS_FOR_DRIFT { return .Some(.NoRateLimitLines) }
+    .None
+}

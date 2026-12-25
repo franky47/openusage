@@ -1,0 +1,41 @@
+namespace t3_usage_bridge
+
+priv const SECOND_NS: i64 = 1_000_000_000
+
+priv fn weekly(used_percent: f64, observed_s: i64) -> Reading {
+    Reading { resource: .Weekly, used_percent, resets_at_secs: 1798516800, observed_ns: observed_s * SECOND_NS }
+}
+
+test "the newest event wins" {
+    let merged = latest_readings([weekly(85.0, 1000), weekly(84.0, 1001), weekly(83.0, 800)])
+    assert merged.len() == 1
+    assert merged[0] == weekly(84.0, 1001)
+}
+
+test "a reset that drops usage shows at once" {
+    let merged = latest_readings([weekly(100.0, 1000), weekly(0.0, 1059)])
+    assert merged[0] == weekly(0.0, 1059)
+}
+
+test "each resource merges on its own and absent ones are left out" {
+    let fable = Reading { resource: .Fable, used_percent: 71.0, resets_at_secs: 1798516800, observed_ns: 900 * SECOND_NS }
+    let merged = latest_readings([weekly(85.0, 1000), fable])
+    assert merged.len() == 2
+    assert merged[0].resource == .Weekly
+    assert merged[1] == fable
+}
+
+test "no readings merge to nothing" {
+    assert latest_readings([]).is_empty()
+}
+
+test "two parallel sessions a point apart post the newer one" {
+    provide { std.sys.Host } {
+        let scan = Scan {}
+        scan_text(std.sys.Fs.read_text("fixtures/events.race.log")?, 0, mut scan)
+        let merged = latest_readings(scan.readings)
+        assert merged.len() == 2
+        assert iso_millis(merged[0].observed_ns) == "2026-12-24T17:40:18.505Z"
+        assert merged[1].resource == .Fable && format_percent(merged[1].used_percent) == "71"
+    }
+}
