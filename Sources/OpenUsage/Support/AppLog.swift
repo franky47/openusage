@@ -80,7 +80,18 @@ enum AppLog {
 
     /// The file sink. Injectable so tests can point it at a temp directory and assert what the level
     /// gate actually writes; production uses the shared `~/Library/Logs/OpenUsage/OpenUsage.log` appender.
-    nonisolated(unsafe) static var sink: LogFile = .shared
+    nonisolated(unsafe) static var sink: LogFile = defaultSink
+
+    /// The shared appender, except under XCTest: test runs log like the app, and their lines must not
+    /// reach the user's real log, where they read as refreshes and pushes from the running app.
+    /// One folder per test process, so parallel workers don't write over each other's lines.
+    static let defaultSink: LogFile = NSClassFromString("XCTestCase") == nil
+        ? .shared
+        : LogFile(
+            directory: FileManager.default.temporaryDirectory
+                .appendingPathComponent("OpenUsageTests.Log.\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true),
+            fileName: "OpenUsage.log"
+        )
 
     // MARK: - Lifecycle
 
