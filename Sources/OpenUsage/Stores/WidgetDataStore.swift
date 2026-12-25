@@ -74,6 +74,9 @@ final class WidgetDataStore {
     /// Last-good snapshots produced on this Mac. These alone are cached and exported to iCloud, so a
     /// peer contribution can never echo back out and multiply on the next device.
     private(set) var localSnapshots: [String: ProviderSnapshot] = [:]
+    /// What each provider itself produced, before pushed limits go on top.
+    @ObservationIgnored private var providerSnapshots: [String: ProviderSnapshot] = [:]
+    @ObservationIgnored private var pushedLimits = PushedLimits()
     var refreshingProviderIDs: Set<String> = []
     /// Wall-clock time the most recent full refresh pass finished. Together with the chosen refresh
     /// cadence it drives the dashboard footer's live "Next update in …" countdown, so the footer reflects
@@ -101,6 +104,8 @@ final class WidgetDataStore {
     @ObservationIgnored var onRefreshOutcome: (@MainActor (String, RefreshOutcome, ErrorCategory?, Bool) -> Void)?
     /// Wired by `AppContainer` to the usage history. Invoked once per successful fetch, never for a cache hit.
     @ObservationIgnored var onLimitsFetched: (@MainActor (ProviderSnapshot) -> Void)?
+    /// Wired by `AppContainer` to the usage history. Invoked with each pushed row that went on screen.
+    @ObservationIgnored var onPushedReading: (@MainActor (ProviderSnapshot) -> Void)?
     /// Wired by `AppContainer`: the pace planner input of a card.
     @ObservationIgnored var paceInput: @MainActor (String) -> PacePlanner.Input? = { _ in nil }
     /// Wired by `AppContainer`: the usage history of a card, oldest first.
@@ -195,6 +200,7 @@ final class WidgetDataStore {
                 AppLog.info(.cache, "stale account cache discarded for \(cardID)")
                 return false
             }
+        self.providerSnapshots = loaded
         self.localSnapshots = loaded
         self.snapshots = loaded
         // Only a snapshot the card's current account provably produced may seed a provider's fallback.
@@ -332,9 +338,8 @@ final class WidgetDataStore {
             // Skip the no-op write: `@Observable` doesn't compare values, so unconditionally
             // re-assigning an unchanged snapshot would re-render the menu-bar label every pass.
             AppLog.debug(.refresh, "cache hit \(providerID)")
-            if localSnapshots[providerID] != cached {
-                localSnapshots[providerID] = cached
-                requestSnapshotRebuild()
+            if providerSnapshots[providerID] != cached {
+                publish(cached)
             }
             return .cacheHit
         }
@@ -416,7 +421,7 @@ final class WidgetDataStore {
             )
             AppLog.debug(.refresh, "preserved last-good history for \(providerID) after scan miss")
         }
-        localSnapshots[providerID] = snapshot
+        publish(snapshot)
         // Stamp the write with the card's launch-resolved account identity; nil (no stamp) for
         // non-account providers and for cards whose identity didn't resolve this launch.
         cache.store(
@@ -424,12 +429,63 @@ final class WidgetDataStore {
             producedByIdentityKey: providerIdentityKeys[providerID],
             persist: snapshotRebuildDeferrals == 0
         )
-        requestSnapshotRebuild()
         if notifyHistoryChange { onLocalHistoryChanged?() }
         AppLog.info(.refresh, "\(providerID) ok (\(durationMs)ms)")
         onLimitsFetched?(snapshot)
         onRefreshOutcome?(providerID, .refreshed, nil, force)
         return .refreshed
+    }
+
+    /// Applies limits another program posted. Returns the keys now on screen, or `nil` when the card has
+    /// no snapshot to put them on yet.
+    func applyPushedLimits(_ request: LocalLimitsPush.Request) -> Set<String>? {
+        let cardID = request.cardID
+        guard let base = providerSnapshots[cardID] else { return nil }
+        let newerThanOwn = request.limits.filter { $0.value.observedAt > base.limitsReadAt }
+        let kept = pushedLimits.keep(newerThanOwn, cardID: cardID)
+        // The adapter posts the same readings again and again; only a newer one may touch the screen.
+        let applied = kept.isEmpty ? [] : publish(base).intersection(kept)
+        let keys = request.limits.keys.sorted().joined(separator: ", ")
+        let message = "\(Self.loggable(request.source)) pushed \(cardID) limits (\(keys)); applied \(applied.sorted())"
+        if applied.isEmpty { AppLog.debug(.localAPI, message) } else { AppLog.info(.localAPI, message) }
+        recordPushedReadings(applied, cardID: cardID)
+        return applied
+    }
+
+    /// Any local program can send `source`: keep it short and printable for the log.
+    private static func loggable(_ source: String?) -> String {
+        String((source ?? "unknown").unicodeScalars.filter { (0x21..<0x7F).contains($0.value) }.prefix(32))
+    }
+
+    /// Each pushed row goes into the usage history on its own, at the time it was seen.
+    private func recordPushedReadings(_ keys: Set<String>, cardID: String) {
+        guard let shown = localSnapshots[cardID] else { return }
+        let limits = pushedLimits.limits(cardID: cardID)
+        for target in PushedLimit.targets(in: registry.limitDescriptorsByProvider[cardID] ?? [])
+        where keys.contains(target.key) {
+            guard let observedAt = limits[target.key]?.observedAt, let line = shown.line(label: target.label) else {
+                continue
+            }
+            var reading = ProviderSnapshot(
+                providerID: cardID, displayName: shown.displayName, lines: [line], refreshedAt: observedAt
+            )
+            reading.limitsObservedAt = observedAt
+            onPushedReading?(reading)
+        }
+    }
+
+    /// Shows a provider's snapshot with the newer pushed limits on top. Returns the keys it put on top.
+    @discardableResult
+    private func publish(_ snapshot: ProviderSnapshot) -> Set<String> {
+        let cardID = snapshot.providerID
+        providerSnapshots[cardID] = snapshot
+        pushedLimits.forget(before: snapshot.limitsReadAt, cardID: cardID)
+        let result = snapshot.applying(
+            pushedLimits.limits(cardID: cardID), descriptors: registry.limitDescriptorsByProvider[cardID] ?? [], now: now()
+        )
+        localSnapshots[cardID] = result.snapshot
+        requestSnapshotRebuild()
+        return result.applied
     }
 
     private func durationMilliseconds(since start: TimeInterval) -> Int {
@@ -656,8 +712,8 @@ final class WidgetDataStore {
     /// loop keeps the last good plan/limits on screen, and without this nothing told the user that data was
     /// stale. Reads the store's injected clock, which tests pin to a fixed value.
     func stalenessHint(for providerID: String) -> StalenessHint? {
-        guard let refreshedAt = snapshots[providerID]?.refreshedAt else { return nil }
-        let age = now().timeIntervalSince(refreshedAt)
+        guard let snapshot = snapshots[providerID] else { return nil }
+        let age = now().timeIntervalSince(snapshot.limitsObservedAt ?? snapshot.refreshedAt)
         guard age >= Self.stalenessThreshold, let duration = Formatters.compactDuration(age) else {
             return nil
         }

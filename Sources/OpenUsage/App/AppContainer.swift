@@ -68,6 +68,9 @@ final class AppContainer {
         // The launch account pass: which account is signed in at each family's default home. Feeds
         // the snapshot cache's account stamp and reconciles the account registry.
         let accountAssembly = await ProviderAccountAssembly.make(waitsForLoginShell: true)
+        let defaultLogin = DefaultLoginWatch(
+            identityKeysByCard: Dictionary(uniqueKeysWithValues: accountAssembly.claudeCards.map { ($0.id, $0.identityKey) })
+        )
 
         let providers = ProviderCatalog.make(
             claudeCards: accountAssembly.claudeCards,
@@ -100,6 +103,12 @@ final class AppContainer {
         Task { await usageHistory.load() }
         dataStore.onLimitsFetched = { snapshot in
             usageHistory.record(snapshot, descriptors: registry.limitDescriptorsByProvider[snapshot.providerID] ?? [])
+        }
+        dataStore.onPushedReading = { snapshot in
+            usageHistory.record(
+                snapshot, descriptors: registry.limitDescriptorsByProvider[snapshot.providerID] ?? [],
+                keepingOtherLimits: true
+            )
         }
         dataStore.paceInput = { usageHistory.paceInputs?[$0] }
         dataStore.usageRecords = { id in usageHistory.records.filter { $0.cardID == id } }
@@ -207,6 +216,10 @@ final class AppContainer {
                 paceInputs: usageHistory.paceInputs,
                 history: usageHistory.records
             )
+        }, defaultLogins: {
+            defaultLogin.claudeLogin().map { ["claude": $0] } ?? [:]
+        }, pushLimits: { [dataStore] request in
+            dataStore.applyPushedLimits(defaultLogin.droppingReadingsFromAnEarlierLogin(request))
         })
         localAPI.start()
         // Become the notification-center delegate so banners show while frontmost — a menu-bar accessory

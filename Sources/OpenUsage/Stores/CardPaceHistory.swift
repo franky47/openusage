@@ -134,7 +134,7 @@ struct CardPaceHistory {
 
     // MARK: - Reading the records
 
-    private func lastPoints(before cutoff: Date) -> [UsageHistoryRecord.Point] {
+    func lastPoints(before cutoff: Date) -> [UsageHistoryRecord.Point] {
         PacePlanner.LimitID.allCases.compactMap { id in
             for case .point(let point) in records.reversed()
             where point.resource == id.rawValue && point.at < cutoff { return point }

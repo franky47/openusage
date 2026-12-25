@@ -46,9 +46,11 @@ final class UsageHistoryStore {
     }
 
     /// Records a successful refresh. A snapshot that repeats earlier limits says nothing new.
-    func record(_ snapshot: ProviderSnapshot, descriptors: [WidgetDescriptor]) {
+    /// `keepingOtherLimits` is for a reading of some limits only, like a push: the pace plan keeps the
+    /// last readings of the others.
+    func record(_ snapshot: ProviderSnapshot, descriptors: [WidgetDescriptor], keepingOtherLimits: Bool = false) {
         guard !snapshot.limitsAreHeld else { return }
-        let at = now()
+        let at = min(snapshot.limitsObservedAt ?? now(), now())
         whenLoaded { [self] in
             var points = UsageHistoryRecord.Point.all(in: snapshot, descriptors: descriptors, at: at)
             var new: [UsageHistoryRecord] = []
@@ -58,7 +60,9 @@ final class UsageHistoryStore {
             if let resets = changedResets(in: snapshot, descriptors: descriptors, at: at) {
                 new.append(.resets(resets))
             }
-            let anchors = planPace(cardID: snapshot.providerID, points: &points, new: new, at: at)
+            let anchors = planPace(
+                cardID: snapshot.providerID, points: &points, new: new, at: at, keepingOtherLimits: keepingOtherLimits
+            )
             new += anchors.map(UsageHistoryRecord.anchor)
             new += points.filter(isWorthWriting).map(UsageHistoryRecord.point)
             append(new)
@@ -81,11 +85,15 @@ final class UsageHistoryStore {
 
     /// Fills the points' pace. Returns the anchors that moved.
     private func planPace(
-        cardID: String, points: inout [UsageHistoryRecord.Point], new: [UsageHistoryRecord], at: Date
+        cardID: String, points: inout [UsageHistoryRecord.Point], new: [UsageHistoryRecord], at: Date,
+        keepingOtherLimits: Bool
     ) -> [UsageHistoryRecord.Anchor] {
         guard var history = CardPaceHistory(cardID: cardID, history: records) else { return [] }
         history.add(new)
-        let (input, moved) = history.plan(points: points, now: at, calendar: calendar())
+        let others = keepingOtherLimits
+            ? history.lastPoints(before: at).filter { last in !points.contains { $0.resource == last.resource } }
+            : []
+        let (input, moved) = history.plan(points: points + others, now: at, calendar: calendar())
         paceInputs?[cardID] = input
         let plans = PacePlanner.plan(input)
         for index in points.indices {

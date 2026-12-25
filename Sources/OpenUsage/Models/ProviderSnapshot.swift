@@ -16,9 +16,12 @@ struct ProviderSnapshot: Hashable, Sendable, Codable {
     /// surfaces as the provider header's amber triangle rather than blanking the provider. Cached with the
     /// snapshot; cleared on the next refresh when the condition resolves.
     var warning: String?
-    /// True when the provider couldn't read its limits and repeated the last good ones, e.g. during a
-    /// Claude rate-limit wait. The usage history skips such a snapshot.
+    /// True when the provider couldn't read its limits and repeated the last good ones, or showed none, e.g.
+    /// during a Claude rate-limit wait. The usage history skips such a snapshot.
     var limitsAreHeld = false
+    /// When the provider read the limits on this snapshot. `nil` when unknown: `refreshedAt` then stands in,
+    /// unless the limits are held.
+    var limitsObservedAt: Date?
     /// True when the provider answered that the account holds no banked resets. False also when it could not say.
     var hasNoResets = false
     /// Set only on error snapshots: a stable, non-PII bucket for the failure, read by telemetry on the
@@ -47,6 +50,12 @@ struct ProviderSnapshot: Hashable, Sendable, Codable {
 
     func line(label: String) -> MetricLine? {
         lines.first { $0.label == label }
+    }
+
+    /// When the limits on screen were read. A held snapshot that doesn't know reads as the distant past,
+    /// so any real reading beats it.
+    var limitsReadAt: Date {
+        limitsObservedAt ?? (limitsAreHeld ? .distantPast : refreshedAt)
     }
 
     /// The success-path counterpart to `error(provider:message:)`: derives `providerID`/`displayName`

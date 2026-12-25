@@ -38,6 +38,17 @@ final class StalenessLabelTests: XCTestCase {
         XCTAssertEqual(store.stalenessHint(for: "devin")?.tooltip, "Last updated 3d 0h ago")
     }
 
+    /// A rate-limited Claude refresh repeats its last reading under a fresh `refreshedAt`. The reading's
+    /// own age must show, or four-hour-old limits pass for current ones.
+    func testHeldSnapshotShowsTheAgeOfItsReading() {
+        let store = makeStore()
+        var held = snapshot(refreshedAt: now)
+        held.limitsAreHeld = true
+        held.limitsObservedAt = now.addingTimeInterval(-4 * 60 * 60)
+        store.snapshots["devin"] = held
+        XCTAssertEqual(store.stalenessHint(for: "devin")?.tooltip, "Last updated 4h ago")
+    }
+
     func testMissingSnapshotHasNoStalenessLabel() {
         let store = makeStore()
         XCTAssertNil(store.stalenessHint(for: "devin"))

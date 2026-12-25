@@ -79,3 +79,24 @@ Some logins live in your macOS Keychain, and macOS asks before OpenUsage can rea
 ## Stale data
 
 Because a failed refresh keeps the last good values on screen, those values can persist if refreshes keep failing — so a plan or limit that changed on the provider's side could otherwise keep showing the old figures indefinitely. To make that obvious, a small **"Outdated"** tag appears next to the provider's name once its data is more than a couple of refresh cycles old (about ten minutes); hover it for the precise age ("Last updated 3h ago"). The tag stays short so it never crowds a long plan name. When you see it, the numbers below are from that earlier time, not live — usually because the provider is failing to refresh (check the warning triangle) or the Mac was asleep. A successful refresh clears it.
+
+When Anthropic rate-limits Claude, OpenUsage keeps showing the last limits it read. The tag counts from that
+reading, not from the refresh that repeated it, and the local API marks those limits `stale`.
+
+## Limits from other programs
+
+Another program on this Mac can post limits it saw to the [local API](local-http-api.md#post-v1limitsid).
+
+- OpenUsage shows a posted limit only when it is newer than its own reading. It also fills a card that has no
+  limits yet, for example right after you use a reset while Anthropic rate-limits OpenUsage.
+  OpenUsage drops what was posted before the reset.
+- Posted Claude limits go to the card of the login Claude Code uses. After you switch accounts, OpenUsage drops
+  readings seen before it noticed the switch, so the card waits for your next Claude reply. A switch away and
+  back while OpenUsage is closed goes unseen.
+- The usage history gets each posted limit at the time the program saw it.
+- OpenUsage's own next reading replaces a posted limit when that reading is newer.
+- The "Outdated" tag stays while any limit on the card still comes from an old reading.
+- After a restart, OpenUsage shows its own readings until the program posts again.
+
+`tools/t3-usage-bridge` posts the Claude limits that T3 Code receives with every Claude reply.
+That keeps Claude current while Anthropic rate-limits OpenUsage.

@@ -52,6 +52,47 @@ final class ClaudeLaunchSnapshotTests: XCTestCase {
         XCTAssertEqual(badge(snapshot.lines, "Status")?.hasPrefix("Rate limited"), true)
         XCTAssertNil(progressUsed(snapshot.lines, "Session"))
         XCTAssertEqual(snapshot.warning?.hasPrefix("Updates blocked by Anthropic"), true)
+        XCTAssertTrue(snapshot.limitsAreHeld, "no limits came back, so a pushed reading may fill them")
+        XCTAssertNil(snapshot.limitsObservedAt)
+    }
+
+    /// Limits read before a claim are wrong after it, so a pushed reading from then must not fill the badge.
+    func testBadgeAfterAClaimSaysItsLimitsAreUnknownSinceTheClaim() async {
+        let clock = LaunchSnapshotLockedValue(Self.now)
+        let usageCalls = LaunchSnapshotLockedValue(0)
+        let fixture = makeFixture(now: { clock.value }) { request in
+            if request.url.path == "/api/oauth/profile" { return Self.profileResponse() }
+            usageCalls.value += 1
+            return usageCalls.value == 1 ? Self.usage(percent: 25) : Self.rateLimited()
+        }
+        _ = await fixture.provider.refresh()
+        let claimedAt = Self.now.addingTimeInterval(600)
+        clock.value = claimedAt
+        fixture.provider.forgetUsageAfterResetClaim()
+
+        let limited = await fixture.provider.refresh()
+
+        XCTAssertEqual(badge(limited.lines, "Status")?.hasPrefix("Rate limited"), true)
+        XCTAssertEqual(limited.limitsObservedAt, claimedAt)
+    }
+
+    func testRateLimitedRefreshKeepsTheTimeTheLimitsWereRead() async {
+        let clock = LaunchSnapshotLockedValue(Self.now)
+        let usageCalls = LaunchSnapshotLockedValue(0)
+        let fixture = makeFixture(now: { clock.value }) { request in
+            if request.url.path == "/api/oauth/profile" { return Self.profileResponse() }
+            usageCalls.value += 1
+            return usageCalls.value == 1 ? Self.usage(percent: 25) : Self.rateLimited()
+        }
+
+        let live = await fixture.provider.refresh()
+        clock.value = Self.now.addingTimeInterval(3_600)
+        let held = await fixture.provider.refresh()
+
+        XCTAssertEqual(live.limitsObservedAt, Self.now)
+        XCTAssertTrue(held.limitsAreHeld)
+        XCTAssertEqual(held.limitsObservedAt, Self.now)
+        XCTAssertEqual(held.refreshedAt, Self.now.addingTimeInterval(3_600))
     }
 
     func testLaunchSnapshotStampedByAnotherAccountIsNotAdopted() {
@@ -177,6 +218,7 @@ final class ClaudeLaunchSnapshotTests: XCTestCase {
 
     private func makeFixture(
         expectedIdentityKey: String? = ClaudeLaunchSnapshotTests.identity,
+        now: @escaping @Sendable () -> Date = { ClaudeLaunchSnapshotTests.now },
         handler: @escaping @Sendable (HTTPRequest) -> HTTPResponse
     ) -> Fixture {
         let files = FakeFiles([path: Self.credentials(access: "token-a", refresh: "refresh-a")])
@@ -191,7 +233,7 @@ final class ClaudeLaunchSnapshotTests: XCTestCase {
             authStore: authStore,
             usageClient: ClaudeUsageClient(httpClient: RoutingHTTPClient(handler: handler)),
             logUsageScanner: ClaudeLogFixture.scanner(home: nil),
-            now: { Self.now },
+            now: now,
             pricing: { TestPricing.bundled }
         )
         return Fixture(provider: provider, files: files)

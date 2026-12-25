@@ -68,8 +68,9 @@ enum LocalLimitsAPI {
         ) {
             displayName = snapshot.displayName
             plan = snapshot.plan
-            fetchedAt = OpenUsageISO8601.string(from: snapshot.refreshedAt)
-            let expiry = snapshot.refreshedAt.addingTimeInterval(RefreshSetting.interval)
+            let readAt = snapshot.limitsObservedAt ?? snapshot.refreshedAt
+            fetchedAt = OpenUsageISO8601.string(from: readAt)
+            let expiry = readAt.addingTimeInterval(RefreshSetting.interval)
             expiresAt = OpenUsageISO8601.string(from: expiry)
             stale = generatedAt >= expiry
 

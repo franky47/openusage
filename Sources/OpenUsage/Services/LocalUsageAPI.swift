@@ -1,8 +1,8 @@
 import Foundation
 
-/// Routing + JSON for the read-only local usage API, kept pure so it's unit-testable —
-/// `LocalUsageServer` is just the transport. The wire format follows docs/local-http-api.md
-/// (camelCase `providerId`, `color`, `fetchedAt`, type-tagged `lines`, `{"error": code}` bodies).
+/// Routing + JSON for the local usage API's GET routes, kept pure so it's unit-testable.
+/// `LocalLimitsPush` reads the one POST, and `LocalUsageServer` is just the transport.
+/// The wire format follows docs/local-http-api.md (camelCase `providerId`, `color`, `fetchedAt`, type-tagged `lines`, `{"error": code}` bodies).
 /// One deliberate break from the original app, made before multi-account ships: `/v1/usage/:token`
 /// returns an array, and both single-token routes answer by plain string matching (exact card id or
 /// family id) — never by resolving state.
@@ -25,6 +25,8 @@ enum LocalUsageAPI {
         var paceInputs: [String: PacePlanner.Input]?
         /// The usage history in memory, oldest first.
         var history: [UsageHistoryRecord] = []
+        /// The login in each family's default home, by family ID, where it could be read.
+        var defaultLogins: [String: DefaultLogin] = [:]
 
         /// Every known card the request token names — an exact card id, or a family id naming all of
         /// that family's cards. Pure string matching, deliberately: the answer never depends on which
@@ -33,6 +35,13 @@ enum LocalUsageAPI {
         func matchingCardIDs(for token: String) -> [String] {
             knownIDs.filter { $0 == token || ProviderAccountID.family(of: $0) == token }.sorted()
         }
+    }
+
+    /// Which card holds the login in a family's default home.
+    enum DefaultLogin: Equatable, Sendable {
+        case card(String)
+        /// The login is an account OpenUsage has no card for.
+        case noCard
     }
 
     struct Response: Equatable, Sendable {
@@ -107,7 +116,7 @@ enum LocalUsageAPI {
 
     static let busy = error(503, "server_busy")
 
-    private static func error(_ status: Int, _ code: String) -> Response {
+    static func error(_ status: Int, _ code: String) -> Response {
         Response(status: status, body: Data(#"{"error":"\#(code)"}"#.utf8))
     }
 

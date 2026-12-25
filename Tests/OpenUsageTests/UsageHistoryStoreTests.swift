@@ -66,6 +66,21 @@ final class UsageHistoryStoreTests: XCTestCase {
         XCTAssertEqual(points(store).count, 2)
     }
 
+    func testAReadingOfSomeLimitsKeepsThePlanOfTheOthers() async {
+        let store = await makeStore()
+        record(store, weekly: 30, fable: 20)
+        advance(minutes: 5)
+        var fableOnly = snapshot(weekly: 0, fable: 25)
+        fableOnly.lines.removeAll { $0.label == "Weekly" }
+        fableOnly.limitsObservedAt = clock.now.addingTimeInterval(-60)
+
+        store.record(fableOnly, descriptors: Self.descriptors, keepingOtherLimits: true)
+
+        XCTAssertNotNil(store.paceInputs?["claude"]?.limits[.weekly], "the weekly plan stays")
+        XCTAssertEqual(points(store).map(\.resource), ["weekly", "fable", "fable"], "only the read limit is written")
+        XCTAssertEqual(points(store).last?.at, clock.now.addingTimeInterval(-60))
+    }
+
     func testAChangeInUsedWindowOrWholePacePercentIsWritten() async {
         let store = await makeStore()
         record(store, weekly: 30)

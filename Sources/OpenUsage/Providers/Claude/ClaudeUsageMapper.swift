@@ -6,8 +6,10 @@ struct ClaudeMappedUsage: Equatable, Sendable {
     /// Provider header notice (amber triangle + tooltip) riding along with this usage, e.g. the
     /// rate-limited warning. `nil` for a clean fetch.
     var warning: String?
-    /// The lines repeat the last good usage instead of a new answer.
+    /// No new limits came back: the lines repeat the last good usage, or carry none.
     var isHeld = false
+    /// When Anthropic answered with these limits. `nil` when unknown.
+    var readAt: Date?
     /// Anthropic answered that the account holds no reset grants.
     var hasNoResets = false
 }

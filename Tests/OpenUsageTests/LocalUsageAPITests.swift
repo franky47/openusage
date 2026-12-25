@@ -164,4 +164,17 @@ final class LocalUsageServerRequestLineTests: XCTestCase {
         XCTAssertEqual(method, "GET")
         XCTAssertEqual(path, "/")
     }
+
+    func testHeadersAreKeyedByLowercaseName() {
+        let headers = LocalUsageServer.parseHeaders(
+            "POST /v1/limits/claude HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length:  42 \r\nbroken line"
+        )
+        XCTAssertEqual(headers, ["content-type": "application/json", "content-length": "42"])
+    }
+
+    func testOnlyTheLimitsOfOneCardTakeAPost() {
+        XCTAssertTrue(LocalLimitsPush.accepts(path: "/v1/limits/claude"))
+        XCTAssertFalse(LocalLimitsPush.accepts(path: "/v1/limits"))
+        XCTAssertFalse(LocalLimitsPush.accepts(path: "/v1/usage/claude"))
+    }
 }

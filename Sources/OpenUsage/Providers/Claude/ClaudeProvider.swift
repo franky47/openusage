@@ -31,6 +31,9 @@ final class ClaudeProvider: ProviderRuntime {
     private var cachedCredentialFingerprint: Data?
     private var verifiedCredentialFingerprint: Data?
     private var lastGoodUsage: ClaudeMappedUsage?
+    /// When a reset claim made the last good usage wrong. A badge served after it says its limits are
+    /// unknown since then, so nothing read earlier can fill them.
+    private var lastGoodUsageForgottenAt: Date?
     private var rateLimitedUntil: Date?
     private static let rateLimitCooldown: TimeInterval = 5 * 60
     /// The account-stamped snapshot painted from the launch cache (see `adoptLaunchSnapshot`). Held in
@@ -351,6 +354,7 @@ final class ClaudeProvider: ProviderRuntime {
             warning: warning
         )
         snapshot.limitsAreHeld = mapped.isHeld
+        snapshot.limitsObservedAt = mapped.readAt
         snapshot.hasNoResets = mapped.hasNoResets
         return snapshot
     }
@@ -437,6 +441,7 @@ final class ClaudeProvider: ProviderRuntime {
         }
 
         var mapped = try ClaudeUsageMapper.mapUsageResponse(response, credentials: working.oauth, now: now())
+        mapped.readAt = now()
         if let resetGrants = try await resetGrantsStatus(
             credentials: working.oauth, expectedGeneration: expectedGeneration,
             forceDesktopFallback: forceDesktopGeneration
@@ -520,7 +525,8 @@ final class ClaudeProvider: ProviderRuntime {
                     subscriptionType: credentials.subscriptionType,
                     rateLimitTier: credentials.rateLimitTier
                 ),
-            lines: lines
+            lines: lines,
+            readAt: snapshot.limitsObservedAt ?? (snapshot.limitsAreHeld ? nil : snapshot.refreshedAt)
         )
     }
 
@@ -587,6 +593,8 @@ final class ClaudeProvider: ProviderRuntime {
     private func rateLimitedSnapshot(credentials: ClaudeOAuth, retryAfterSeconds: Int?) -> ClaudeMappedUsage {
         guard var mapped = lastGoodUsage else {
             var mapped = ClaudeUsageMapper.rateLimitedUsage(credentials: credentials, retryAfterSeconds: retryAfterSeconds)
+            mapped.isHeld = true
+            mapped.readAt = lastGoodUsageForgottenAt
             if let plan = cachedLivePlan(for: credentials) {
                 mapped.plan = plan
             }
@@ -622,6 +630,7 @@ final class ClaudeProvider: ProviderRuntime {
     func forgetUsageAfterResetClaim() {
         forgetGrantsAfterResetClaim()
         lastGoodUsage = nil
+        lastGoodUsageForgottenAt = now()
         rateLimitedUntil = nil
     }
 

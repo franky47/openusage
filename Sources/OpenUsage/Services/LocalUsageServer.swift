@@ -1,7 +1,7 @@
 import Foundation
 import Network
 
-/// Loopback-only HTTP/1.1 listener for the read-only usage API on `127.0.0.1:6736`. Starts with
+/// Loopback-only HTTP/1.1 listener for the usage API on `127.0.0.1:6736`. Starts with
 /// the app; when the port is already taken the feature is silently disabled for the session
 /// (matching the original app). At most 16 requests are served concurrently — beyond that a
 /// connection gets `503 {"error":"server_busy"}` immediately.
@@ -10,14 +10,24 @@ final class LocalUsageServer {
     static let port: UInt16 = 6736
     private static let maxConcurrentConnections = 16
     private static let headLimit = 8192
+    private static let requestDeadline = Duration.seconds(10)
 
     private let state: @MainActor () -> LocalUsageAPI.State
+    /// Read only for a POST: it reads a login file, and a GET doesn't need it.
+    private let defaultLogins: @MainActor () -> [String: LocalUsageAPI.DefaultLogin]
+    private let pushLimits: @MainActor (LocalLimitsPush.Request) -> Set<String>?
     private let queue = DispatchQueue(label: "openusage.local-api")
     private var listener: NWListener?
     private var activeConnections = 0
 
-    init(state: @escaping @MainActor () -> LocalUsageAPI.State) {
+    init(
+        state: @escaping @MainActor () -> LocalUsageAPI.State,
+        defaultLogins: @escaping @MainActor () -> [String: LocalUsageAPI.DefaultLogin],
+        pushLimits: @escaping @MainActor (LocalLimitsPush.Request) -> Set<String>?
+    ) {
         self.state = state
+        self.defaultLogins = defaultLogins
+        self.pushLimits = pushLimits
     }
 
     func start() {
@@ -57,11 +67,17 @@ final class LocalUsageServer {
             return
         }
         activeConnections += 1
+        // A client that stops sending would hold its slot for good. Cancelling ends the pending read with
+        // an error, which frees the slot; on a connection that already answered, it does nothing.
+        Task {
+            try? await Task.sleep(for: Self.requestDeadline)
+            connection.cancel()
+        }
         receiveHead(connection, buffered: Data())
     }
 
-    /// Reads until the end of the request head (`\r\n\r\n`). GET/OPTIONS bodies are irrelevant,
-    /// so the head is all the router needs.
+    /// Reads until the end of the request head (`\r\n\r\n`). GET/OPTIONS bodies are irrelevant, so the
+    /// head is all the router needs; a POST goes on to read its body.
     private func receiveHead(_ connection: NWConnection, buffered: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: Self.headLimit) { data, _, isComplete, error in
             Task { @MainActor [weak self] in
@@ -75,13 +91,67 @@ final class LocalUsageServer {
                 }
                 if let headEnd = buffered.range(of: Data("\r\n\r\n".utf8)) {
                     let head = String(data: buffered[..<headEnd.lowerBound], encoding: .utf8) ?? ""
-                    self.finish(connection, with: self.route(head: head))
+                    let (method, path) = Self.parseRequestLine(head)
+                    if method == "POST", LocalLimitsPush.accepts(path: path) {
+                        self.receiveBody(connection, head: head, buffered: Data(buffered[headEnd.upperBound...]))
+                    } else {
+                        self.finish(connection, with: self.route(head: head))
+                    }
                 } else if error != nil || isComplete || buffered.count >= Self.headLimit {
                     self.finish(connection, with: nil)
                 } else {
                     self.receiveHead(connection, buffered: buffered)
                 }
             }
+        }
+    }
+
+    /// Reads exactly `Content-Length` bytes, refusing a body over `LocalLimitsPush.maxBodyBytes`.
+    private func receiveBody(_ connection: NWConnection, head: String, buffered: Data) {
+        guard let length = Self.parseHeaders(head)["content-length"].flatMap(Int.init), length >= 0 else {
+            finish(connection, with: LocalUsageAPI.error(411, "length_required"))
+            return
+        }
+        guard length <= LocalLimitsPush.maxBodyBytes else {
+            finish(connection, with: LocalLimitsPush.bodyTooLarge)
+            return
+        }
+        guard buffered.count < length else {
+            finish(connection, with: routePush(head: head, body: buffered.prefix(length)))
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: length - buffered.count) { data, _, isComplete, error in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    connection.cancel()
+                    return
+                }
+                let buffered = buffered + (data ?? Data())
+                if buffered.count >= length {
+                    self.finish(connection, with: self.routePush(head: head, body: buffered))
+                } else if error != nil || isComplete {
+                    self.finish(connection, with: nil)
+                } else {
+                    self.receiveBody(connection, head: head, buffered: buffered)
+                }
+            }
+        }
+    }
+
+    private func routePush(head: String, body: Data) -> LocalUsageAPI.Response {
+        let path = Self.parseRequestLine(head).path
+        AppLog.debug(.localAPI, "POST \(path)")
+        var state = state()
+        state.defaultLogins = defaultLogins()
+        let parsed = LocalLimitsPush.parse(
+            path: path, headers: Self.parseHeaders(head), body: body, state: state, now: state.generatedAt
+        )
+        switch parsed {
+        case .rejected(let response):
+            return response
+        case .request(let request):
+            guard let applied = pushLimits(request) else { return LocalLimitsPush.noSnapshot }
+            return LocalLimitsPush.response(requested: Set(request.limits.keys), applied: applied)
         }
     }
 
@@ -97,6 +167,17 @@ final class LocalUsageServer {
     /// site), yields no request line — which must route to a normal `404` rather than trap. The
     /// previous `head.split(...)[0]` force-index crashed the whole `@MainActor` menu-bar process on
     /// any such loopback payload. `nonisolated` + pure so it's unit-testable without the listener.
+    /// Header fields by lowercase name. A repeated field keeps its last value.
+    nonisolated static func parseHeaders(_ head: String) -> [String: String] {
+        var headers: [String: String] = [:]
+        for line in head.split(separator: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            headers[name] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        return headers
+    }
+
     nonisolated static func parseRequestLine(_ head: String) -> (method: String, path: String) {
         guard let requestLine = head.split(separator: "\r\n", maxSplits: 1).first else {
             return ("", "/")
@@ -121,8 +202,13 @@ final class LocalUsageServer {
         case 200: "OK"
         case 204: "No Content"
         case 400: "Bad Request"
+        case 403: "Forbidden"
         case 404: "Not Found"
         case 405: "Method Not Allowed"
+        case 409: "Conflict"
+        case 411: "Length Required"
+        case 413: "Content Too Large"
+        case 415: "Unsupported Media Type"
         case 503: "Service Unavailable"
         default: "OK"
         }

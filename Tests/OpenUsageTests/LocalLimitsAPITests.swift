@@ -272,6 +272,23 @@ final class LocalLimitsAPITests: XCTestCase {
         XCTAssertEqual(actual, expected)
     }
 
+    func testHeldLimitsReportTheTimeTheyWereReadAndGoStale() throws {
+        var snapshot = ProviderSnapshot(
+            providerID: "claude", displayName: "Claude",
+            lines: [.progress(label: "Weekly", used: 75, limit: 100, format: .percent)],
+            refreshedAt: generatedAt
+        )
+        snapshot.limitsAreHeld = true
+        snapshot.limitsObservedAt = generatedAt.addingTimeInterval(-4 * 60 * 60)
+        let state = makeState(snapshot: snapshot, descriptors: [])
+
+        let root = try json(LocalUsageAPI.respond(method: "GET", path: "/v1/limits", state: state).body)
+        let provider = try XCTUnwrap((root["providers"] as? [String: Any])?["claude"] as? [String: Any])
+
+        XCTAssertEqual(provider["fetchedAt"] as? String, "2026-07-12T21:40:00.000Z")
+        XCTAssertEqual(provider["stale"] as? Bool, true)
+    }
+
     private func makeState(snapshot: ProviderSnapshot, descriptors: [WidgetDescriptor]) -> LocalUsageAPI.State {
         LocalUsageAPI.State(
             enabledOrderedIDs: [snapshot.providerID],

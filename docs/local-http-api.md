@@ -1,6 +1,6 @@
 # Local HTTP API
 
-OpenUsage exposes a read-only HTTP API on the loopback interface so other local apps can consume the same usage data shown in the menu bar.
+OpenUsage exposes an HTTP API on the loopback interface so other local apps can read the same usage data shown in the menu bar. One route lets a local program post limits it saw.
 
 **Base URL:** `http://127.0.0.1:6736`
 
@@ -38,6 +38,51 @@ goes back 35 days at most. Write a `+` in a time zone as `%2B`, or use `Z`.
 - **400 Bad Request** — `since` is empty or not a date.
 - **404 Not Found** — the ID names no known provider and no family.
 
+### `POST /v1/limits/:id`
+
+Posts limits that another program on this Mac saw, for example the Claude limits T3 Code receives with each reply.
+OpenUsage shows each one that is newer than its own reading. See [Limits from other programs](refreshing.md#limits-from-other-programs).
+
+```jsonc
+// Content-Type: application/json
+{
+  "source": "t3code",          // optional, for the log
+  "resources": {
+    "weekly": {
+      "used": 85, "limit": 100,
+      "resetsAt": "2026-12-29T04:00:00.000Z", "windowSeconds": 604800,
+      "observedAt": "2026-12-24T17:41:04.267Z"
+    }
+  }
+}
+```
+
+- `:id` must name exactly one card: its card ID, or a family ID. For `claude`, OpenUsage reads which login
+  Claude Code uses at each post and picks that login's card, which after a swap can be a `claude@…` card.
+  It drops readings seen before the first post that found that login. A switch away and back while OpenUsage
+  is closed goes unseen.
+- Resource keys are the card's consumption resources that come from a meter, for example Claude
+  `session`, `weekly`, `fable` and `sonnet`.
+- `used` is 0 or more and `limit` more than 0, in the resource's unit.
+- `resetsAt` and `windowSeconds` are optional. Without them, OpenUsage keeps the ones it has.
+  A card with no limits at all, like Claude while it shows "Rate limited", gets a row for each posted percent
+  limit. Send `windowSeconds` so the row gets a pace line too.
+- A limit whose `resetsAt` has passed is ignored.
+- `observedAt` is when the program saw the value, at most 5 minutes in the future. A later time counts as
+  the time OpenUsage got the request.
+- The body is at most 64 KB.
+
+Replies:
+
+- **200 OK** — `{"applied":["weekly"],"ignored":[]}`. `ignored` lists the keys OpenUsage already shows a newer
+  reading for, or can't show: its window has reset, or the card has no row for it.
+- **400 Bad Request** — `invalid_body`, or `unknown_resource` for a key that can't be posted.
+- **403 Forbidden** — the request carries an `Origin` header. Browsers send one with every POST.
+- **404 Not Found** — the ID names no known card.
+- **409 Conflict** — `unknown_login` when Claude Code uses a login OpenUsage has no card for, `ambiguous_provider` when a family
+  has several cards and OpenUsage can't tell which login is current, `no_snapshot` when the card has no data yet.
+- **411 Length Required**, **413 Content Too Large**, **415 Unsupported Media Type** (anything but `application/json`).
+
 ### `GET /v1/usage`
 
 Returns the legacy UI-oriented snapshots for all **enabled** providers, in your dashboard order. Existing
@@ -63,7 +108,7 @@ Works for disabled providers too.
 
 ### Everything else
 
-Methods other than `GET`/`OPTIONS` return **405**; unknown routes return **404**. When the server is already handling its maximum of 16 concurrent connections, requests get **503** — back off and retry.
+`POST` works on `/v1/limits/:id` only. Other methods return **405**; unknown routes return **404**. When the server is already handling its maximum of 16 concurrent connections, requests get **503** — back off and retry.
 
 ## Limits response shape
 
@@ -132,7 +177,8 @@ Methods other than `GET`/`OPTIONS` return **405**; unknown routes return **404**
 `remaining`, and a 0–1 `utilization`. Reset, window, expiry-list, and `estimated` fields appear only when
 the provider supplies that meaning. A provider or resource with no current value is omitted rather than
 invented as zero. `expiresAt` is always `fetchedAt` plus the same five-minute freshness interval used by
-the app and CLI; `stale` says whether that instant has passed. Refresh failures appear in `errors` as
+the app and CLI; `stale` says whether that instant has passed. `fetchedAt` is when the limits were read: while
+Anthropic rate-limits Claude, that is the last reading OpenUsage repeats. Refresh failures appear in `errors` as
 `{"providerId":"…","message":"…"}` while a last-good provider snapshot remains available.
 For bounded progress resources, `unit` follows the provider's live metric format. For example, Cursor
 `totalUsage` is `percent` on percentage-based plans, `requests` on request-based Enterprise plans, and
@@ -266,13 +312,18 @@ The in-app model breakdown shown when hovering spend rows is not included in thi
 { "error": "provider_not_found" }
 ```
 
-Codes: `provider_not_found`, `not_found`, `invalid_since`, `method_not_allowed`, `server_busy`.
+Codes: `provider_not_found`, `not_found`, `invalid_since`, `method_not_allowed`, `server_busy`,
+`invalid_body`, `unknown_resource`, `forbidden`, `unknown_login`, `ambiguous_provider`, `no_snapshot`, `length_required`,
+`body_too_large`, `unsupported_media_type`.
 
 ## CORS and privacy
 
 All responses include permissive CORS headers (`Access-Control-Allow-Origin: *`, methods `GET, OPTIONS`). `OPTIONS` requests return **204** for preflight.
 
 The server only listens on the loopback interface (`127.0.0.1`), so it is not reachable from other machines on your network. Because the CORS header is permissive, though, a web page open in your browser can read your usage snapshots and limit history from this API while the app is running. The data exposed is your usage numbers and the resets you hold — no credentials or tokens are ever served. This matches the original app's behavior so existing integrations keep working.
+
+A web page can't post limits. Browsers send an `Origin` header with every POST, and OpenUsage refuses those.
+A JSON body also makes the browser ask first, and OpenUsage allows pages only `GET`.
 
 ## Caching behavior
 
