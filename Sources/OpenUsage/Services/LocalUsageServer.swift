@@ -17,14 +17,22 @@ final class LocalUsageServer {
     private let defaultLogins: @MainActor () -> [String: LocalUsageAPI.DefaultLogin]
     private let pushLimits: @MainActor (LocalLimitsPush.Request) -> Set<String>?
     private let queue = DispatchQueue(label: "openusage.local-api")
+    private let requestedPort: UInt16
     private var listener: NWListener?
     private var activeConnections = 0
 
+    /// The port the listener holds once it is ready. With `port: 0`, the system picks a free one.
+    var boundPort: UInt16? { listener?.port?.rawValue }
+
+    /// - Parameter port: `LocalUsageServer.port` in the app; tests pass 0 so they never clash with a
+    ///   running app.
     init(
+        port: UInt16 = LocalUsageServer.port,
         state: @escaping @MainActor () -> LocalUsageAPI.State,
         defaultLogins: @escaping @MainActor () -> [String: LocalUsageAPI.DefaultLogin],
         pushLimits: @escaping @MainActor (LocalLimitsPush.Request) -> Set<String>?
     ) {
+        self.requestedPort = port
         self.state = state
         self.defaultLogins = defaultLogins
         self.pushLimits = pushLimits
@@ -34,7 +42,7 @@ final class LocalUsageServer {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
             host: "127.0.0.1",
-            port: NWEndpoint.Port(rawValue: Self.port)!
+            port: NWEndpoint.Port(rawValue: requestedPort)!
         )
 
         let listener: NWListener
@@ -58,6 +66,13 @@ final class LocalUsageServer {
         }
         listener.start(queue: queue)
         self.listener = listener
+    }
+
+    /// Cancels the listener. The port frees only once the cancel completes, a moment later, so a
+    /// restart on the same fixed port right away can fail; tests use `port: 0`.
+    func stop() {
+        listener?.cancel()
+        listener = nil
     }
 
     private func accept(_ connection: NWConnection) {
