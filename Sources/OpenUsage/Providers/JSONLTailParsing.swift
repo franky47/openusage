@@ -12,7 +12,8 @@ struct JSONLTailParser<Item: Codable & Sendable>: Sendable {
 
     static func stateful<State: Codable & Sendable>(
         initial: State,
-        parse: @escaping @Sendable (Data, inout State) -> [Item]?
+        parse: @escaping @Sendable (Data, inout State) -> [Item]?,
+        oversizedRecordMatters: @escaping @Sendable (_ piece: Data) -> Bool = { _ in true }
     ) -> Self {
         Self(read: { path, start, upTo, encodedState in
             var initialState = initial
@@ -27,7 +28,8 @@ struct JSONLTailParser<Item: Codable & Sendable>: Sendable {
                 startingAt: start,
                 upTo: upTo,
                 initialState: initialState,
-                parse: parse
+                parse: parse,
+                oversizedRecordMatters: oversizedRecordMatters
             )
             let state = try JSONEncoder().encode(result.state)
             return JSONLStreamingReader.Result(
@@ -41,6 +43,7 @@ struct JSONLTailParser<Item: Codable & Sendable>: Sendable {
     }
 
     static func stateless(
+        oversizedRecordMatters: @escaping @Sendable (_ piece: Data) -> Bool = { _ in true },
         _ parse: @escaping @Sendable (Data) -> [Item]?
     ) -> Self {
         Self(read: { path, start, upTo, _ in
@@ -50,7 +53,8 @@ struct JSONLTailParser<Item: Codable & Sendable>: Sendable {
                     startingAt: start,
                     upTo: upTo,
                     initialState: JSONLStatelessParserState(),
-                    parse: { chunk, _ in parse(chunk) }
+                    parse: { chunk, _ in parse(chunk) },
+                    oversizedRecordMatters: oversizedRecordMatters
                 )
             return JSONLStreamingReader.Result(
                 items: result.items,

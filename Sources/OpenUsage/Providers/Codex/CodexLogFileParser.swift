@@ -9,6 +9,19 @@ struct CodexLogFileParser: Sendable {
     private static let taskStartedToken = Data(#"task_started""#.utf8)
     private static let threadSettingsToken = Data(#"thread_settings_applied""#.utf8)
 
+    /// Whether a piece of a line has a type marker this parser reads, as `parse` looks for them. A big
+    /// tool output or compacted history has none, so skipping it loses no usage.
+    static func mayBeUsed(_ piece: Data) -> Bool {
+        var cursor = piece.startIndex
+        while let found = piece.range(of: typeMarker, in: cursor..<piece.endIndex) {
+            let value = piece[found.upperBound...]
+            if [turnContextToken, tokenCountToken, sessionMetaToken, taskStartedToken, threadSettingsToken]
+                .contains(where: { value.starts(with: $0) }) { return true }
+            cursor = found.upperBound
+        }
+        return false
+    }
+
     struct ParseState: Codable, Sendable, Equatable {
         var previousTotals: CodexLogUsageScanner.RawUsage?
         var currentModel: String?

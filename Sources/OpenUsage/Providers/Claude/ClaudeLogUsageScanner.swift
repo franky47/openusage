@@ -480,7 +480,10 @@ actor ClaudeLogUsageScanner {
 
     // MARK: - Line parsing
 
-    static let tailParser = JSONLTailParser<Entry>.stateless { parseFile($0) }
+    /// Only an oversized line with a `usage` object loses usage when skipped: the marker `parseFile` looks for.
+    static let tailParser = JSONLTailParser<Entry>.stateless(
+        oversizedRecordMatters: { $0.range(of: Data(#""usage":{"#.utf8)) != nil }
+    ) { parseFile($0) }
 
     /// Parse every usage line of one session file. Entries keep their raw timestamps — the date
     /// window is applied at aggregation so a cached parse stays valid as the window slides.

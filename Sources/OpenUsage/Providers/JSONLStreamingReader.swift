@@ -5,6 +5,9 @@ import Foundation
 enum JSONLStreamingReader {
     static let readChunkBytes = 64 * 1024
     static let maximumRecordBytes = 1024 * 1024
+    /// Each piece of an oversized record a parser checks overlaps the last by this much, so a marker
+    /// that spans two reads is still found.
+    static let oversizedRecordOverlapBytes = 64
 
     struct Result<Item: Sendable, State: Sendable>: Sendable {
         var items: [Item]?
@@ -19,7 +22,8 @@ enum JSONLStreamingReader {
         startingAt: Int = 0,
         upTo: Int? = nil,
         initialState: State,
-        parse: @Sendable (Data, inout State) -> [Item]?
+        parse: @Sendable (Data, inout State) -> [Item]?,
+        oversizedRecordMatters: @Sendable (_ piece: Data) -> Bool = { _ in true }
     ) throws -> Result<Item, State> {
         precondition(startingAt >= 0)
         if let upTo {
@@ -37,6 +41,8 @@ enum JSONLStreamingReader {
         var batch = Data()
         var oversizedRecordCount = 0
         var discardingOversizedRecord = false
+        var oversizedRecordMattersSoFar = false
+        var oversizedOverlap = Data()
         var readAnyBytes = false
         var streamOffset = startingAt
         var parsedOffset = startingAt
@@ -51,8 +57,21 @@ enum JSONLStreamingReader {
             return true
         }
 
+        /// A skipped record counts only if some piece of it holds what the parser reads.
+        func checkOversized(_ piece: Data) {
+            if !oversizedRecordMattersSoFar { oversizedRecordMattersSoFar = oversizedRecordMatters(piece) }
+            oversizedOverlap = Data(piece.suffix(oversizedRecordOverlapBytes))
+        }
+
+        func countOversizedRecordIfItMatters() {
+            if oversizedRecordMattersSoFar { oversizedRecordCount += 1 }
+            oversizedRecordMattersSoFar = false
+            oversizedOverlap = Data()
+        }
+
         func finishRecord(terminated: Bool) throws -> Bool {
             guard !discardingOversizedRecord else {
+                countOversizedRecordIfItMatters()
                 discardingOversizedRecord = false
                 return true
             }
@@ -88,14 +107,14 @@ enum JSONLStreamingReader {
                 let fragment = chunk[offset..<end]
                 let fragmentCount = fragment.count
 
-                if !discardingOversizedRecord {
-                    if fragment.count > maximumRecordBytes - pendingRecord.count {
-                        oversizedRecordCount += 1
-                        discardingOversizedRecord = true
-                        pendingRecord.removeAll(keepingCapacity: false)
-                    } else {
-                        pendingRecord.append(contentsOf: fragment)
-                    }
+                if discardingOversizedRecord {
+                    checkOversized(oversizedOverlap + fragment)
+                } else if fragment.count > maximumRecordBytes - pendingRecord.count {
+                    checkOversized(pendingRecord + fragment)
+                    discardingOversizedRecord = true
+                    pendingRecord.removeAll(keepingCapacity: false)
+                } else {
+                    pendingRecord.append(contentsOf: fragment)
                 }
 
                 if let newline {
@@ -135,6 +154,7 @@ enum JSONLStreamingReader {
             }
         }
         if discardingOversizedRecord {
+            countOversizedRecordIfItMatters()
             endsAtLineBoundary = false
         }
         guard try flushBatch() else {

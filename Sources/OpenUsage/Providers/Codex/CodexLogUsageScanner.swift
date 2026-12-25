@@ -208,7 +208,8 @@ actor CodexLogUsageScanner {
             let events = parser.parse(chunk)
             state = parser.state
             return events
-        }
+        },
+        oversizedRecordMatters: { CodexLogFileParser.mayBeUsed($0) }
     )
 
     /// Parse one rollout file: track the current model from `turn_context` and the current service
