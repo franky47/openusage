@@ -442,7 +442,7 @@ final class WidgetDataStore {
         let cardID = request.cardID
         guard let base = providerSnapshots[cardID] else { return nil }
         let newerThanOwn = request.limits.filter { $0.value.observedAt > base.limitsReadAt }
-        let kept = pushedLimits.keep(newerThanOwn, cardID: cardID)
+        let kept = pushedLimits.keep(ignoringRoundingFalls(in: newerThanOwn, cardID: cardID), cardID: cardID)
         // The adapter posts the same readings again and again; only a newer one may touch the screen.
         let applied = kept.isEmpty ? [] : publish(base).intersection(kept)
         let keys = request.limits.keys.sorted().joined(separator: ", ")
@@ -450,6 +450,13 @@ final class WidgetDataStore {
         if applied.isEmpty { AppLog.debug(.localAPI, message) } else { AppLog.info(.localAPI, message) }
         recordPushedReadings(applied, cardID: cardID)
         return applied
+    }
+
+    private func ignoringRoundingFalls(in limits: [String: PushedLimit], cardID: String) -> [String: PushedLimit] {
+        PushedLimit.targets(in: registry.limitDescriptorsByProvider[cardID] ?? []).reduce(into: limits) { limits, target in
+            let shown = localSnapshots[cardID]?.line(label: target.label)
+            limits[target.key] = limits[target.key]?.ignoringRoundingFall(from: shown)
+        }
     }
 
     /// Any local program can send `source`: keep it short and printable for the log.

@@ -20,11 +20,13 @@ final class WidgetDataStorePushedLimitsTests: XCTestCase {
         func refresh() async -> ProviderSnapshot { snapshot }
     }
 
-    private func weekly(_ used: Double, at time: Date, held: Bool = false) -> ProviderSnapshot {
+    private func weekly(
+        _ used: Double, at time: Date, held: Bool = false, resetsAt: Date? = nil
+    ) -> ProviderSnapshot {
         var snapshot = ProviderSnapshot(
             providerID: provider.id,
             displayName: provider.displayName,
-            lines: [.progress(label: "Weekly", used: used, limit: 100, format: .percent)],
+            lines: [.progress(label: "Weekly", used: used, limit: 100, format: .percent, resetsAt: resetsAt)],
             refreshedAt: time
         )
         snapshot.limitsAreHeld = held
@@ -53,9 +55,9 @@ final class WidgetDataStorePushedLimitsTests: XCTestCase {
         return SettableRuntime(provider: provider, descriptors: [descriptor], snapshot: weekly(75, at: lastLiveRead))
     }
 
-    private func push(_ used: Double, at time: Date) -> LocalLimitsPush.Request {
+    private func push(_ used: Double, at time: Date, resetsAt: Date? = nil) -> LocalLimitsPush.Request {
         .init(cardID: provider.id, source: "test", limits: [
-            "weekly": PushedLimit(used: used, limit: 100, resetsAt: nil, observedAt: time)
+            "weekly": PushedLimit(used: used, limit: 100, resetsAt: resetsAt, observedAt: time)
         ])
     }
 
@@ -129,6 +131,74 @@ final class WidgetDataStorePushedLimitsTests: XCTestCase {
         XCTAssertEqual(recorded.first?.limitsAreHeld, false)
         XCTAssertEqual(recorded.first?.lines.map(\.label), ["Weekly"])
         XCTAssertEqual(recorded.first?.limitsObservedAt, lastLiveRead.addingTimeInterval(60))
+    }
+
+    func testPushOnePointLowerThanTheLiveReadingKeepsTheShownValue() async {
+        let store = makeStore(makeRuntime(), name: "push-one-point-lower")
+        await store.refresh(providerID: provider.id, force: true)
+        var recorded: [ProviderSnapshot] = []
+        store.onPushedReading = { recorded.append($0) }
+
+        let applied = store.applyPushedLimits(push(74, at: lastLiveRead.addingTimeInterval(60)))
+
+        XCTAssertEqual(applied, ["weekly"])
+        XCTAssertEqual(shownWeekly(store), 75)
+        XCTAssertEqual(
+            recorded.map(\.lines), [[.progress(label: "Weekly", used: 75, limit: 100, format: .percent)]]
+        )
+        XCTAssertEqual(recorded.map(\.limitsObservedAt), [lastLiveRead.addingTimeInterval(60)])
+    }
+
+    func testPushOnePointLowerWithAFloatingPointErrorKeepsTheShownValue() async {
+        let runtime = makeRuntime()
+        runtime.snapshot = weekly(30, at: lastLiveRead)
+        let store = makeStore(runtime, name: "push-float-error")
+        await store.refresh(providerID: provider.id, force: true)
+
+        _ = store.applyPushedLimits(push(0.29 * 100, at: lastLiveRead.addingTimeInterval(60)))
+
+        XCTAssertEqual(shownWeekly(store), 30)
+    }
+
+    func testPushesThatFallOnePointAtATimeStillLowerTheShownValue() async {
+        let store = makeStore(makeRuntime(), name: "push-slow-fall")
+        await store.refresh(providerID: provider.id, force: true)
+
+        _ = store.applyPushedLimits(push(80, at: lastLiveRead.addingTimeInterval(60)))
+        _ = store.applyPushedLimits(push(79, at: lastLiveRead.addingTimeInterval(120)))
+        XCTAssertEqual(shownWeekly(store), 80)
+
+        _ = store.applyPushedLimits(push(78, at: lastLiveRead.addingTimeInterval(180)))
+        XCTAssertEqual(shownWeekly(store), 78)
+    }
+
+    func testPushOnePointLowerInTheSameWindowKeepsTheShownValue() async {
+        let resetsAt = Date().addingTimeInterval(3_600)
+        let runtime = makeRuntime()
+        runtime.snapshot = weekly(75, at: lastLiveRead, resetsAt: resetsAt)
+        let store = makeStore(runtime, name: "push-same-window")
+        await store.refresh(providerID: provider.id, force: true)
+
+        let applied = store.applyPushedLimits(
+            push(74, at: lastLiveRead.addingTimeInterval(60), resetsAt: resetsAt.addingTimeInterval(-1))
+        )
+
+        XCTAssertEqual(applied, ["weekly"])
+        XCTAssertEqual(shownWeekly(store), 75)
+    }
+
+    func testPushOnePointLowerInANewWindowIsShown() async {
+        let resetsAt = Date().addingTimeInterval(3_600)
+        let runtime = makeRuntime()
+        runtime.snapshot = weekly(1, at: lastLiveRead, resetsAt: resetsAt)
+        let store = makeStore(runtime, name: "push-new-window")
+        await store.refresh(providerID: provider.id, force: true)
+
+        _ = store.applyPushedLimits(
+            push(0, at: lastLiveRead.addingTimeInterval(60), resetsAt: resetsAt.addingTimeInterval(604_800))
+        )
+
+        XCTAssertEqual(shownWeekly(store), 0)
     }
 
     func testPushFillsARateLimitedCardThatHasNoLimitsYet() async {

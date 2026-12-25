@@ -2,7 +2,7 @@ import Foundation
 
 /// A limit reading that another program on this Mac saw and posted to `POST /v1/limits/:id`.
 struct PushedLimit: Hashable, Sendable {
-    let used: Double
+    var used: Double
     let limit: Double
     let resetsAt: Date?
     var windowSeconds: Int?
@@ -21,6 +21,22 @@ struct PushedLimit: Hashable, Sendable {
                 .filter { $0.kind == .consumption && $0.source == .progress }
                 .map { Target(key: $0.key, label: descriptor.metricLabel, unit: $0.unit) }
         }
+    }
+
+    /// Claude's replies report up to a point less than its usage endpoint, so a fall that small is not real.
+    func ignoringRoundingFall(from shown: MetricLine?) -> PushedLimit {
+        guard case .progress(_, let shownUsed, let shownLimit, .percent, let shownResetsAt, _, _) = shown,
+              shownLimit == limit, shownUsed > used, (shownUsed - used).rounded() <= 1,
+              !isInAnotherWindow(than: shownResetsAt)
+        else { return self }
+        var steady = self
+        steady.used = shownUsed
+        return steady
+    }
+
+    private func isInAnotherWindow(than shownResetsAt: Date?) -> Bool {
+        guard let resetsAt, let shownResetsAt else { return false }
+        return abs(resetsAt.timeIntervalSince(shownResetsAt)) >= PacePlanner.windowTolerance
     }
 
     /// The row this reading shows as. A row the provider didn't send can only be made for a percent limit.

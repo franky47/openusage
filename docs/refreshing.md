@@ -90,6 +90,9 @@ Another program on this Mac can post limits it saw to the [local API](local-http
 - OpenUsage shows a posted limit only when it is newer than its own reading. It also fills a card that has no
   limits yet, for example right after you use a reset while Anthropic rate-limits OpenUsage.
   OpenUsage drops what was posted before the reset.
+- When a posted percentage is 1 point or less below the shown one, in the same window, OpenUsage keeps the shown
+  one. Claude's replies often report 1 point less than its usage endpoint, and without this the number would flip
+  between the two. A larger fall shows at once; a real 1-point fall shows at OpenUsage's own next reading.
 - Posted Claude limits go to the card of the login Claude Code uses. After you switch accounts, OpenUsage drops
   readings seen before it noticed the switch, so the card waits for your next Claude reply. A switch away and
   back while OpenUsage is closed goes unseen.
