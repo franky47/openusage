@@ -1,7 +1,7 @@
 import Foundation
 
 /// Conflicting ownership must never be treated as an unattributed session.
-enum ClaudeSessionIdentity: Equatable, Sendable {
+enum ClaudeSessionIdentity: Codable, Equatable, Sendable {
     case owned(organizationID: String, accountID: String?)
     case unattributed
     case conflicted
@@ -44,5 +44,21 @@ enum ClaudeSessionIdentity: Equatable, Sendable {
         }
         guard !isCancelled() else { return nil }
         return owner.map { .owned(organizationID: $0, accountID: account) } ?? .unattributed
+    }
+
+    /// The identity of two parts of one log, as one search over both would find it.
+    func combined(with other: Self) -> Self {
+        switch (self, other) {
+        case (.conflicted, _), (_, .conflicted):
+            return .conflicted
+        case (.unattributed, _):
+            return other
+        case (_, .unattributed):
+            return self
+        case let (.owned(owner, account), .owned(otherOwner, otherAccount)):
+            guard owner == otherOwner else { return .conflicted }
+            if let account, let otherAccount, account != otherAccount { return .conflicted }
+            return .owned(organizationID: owner, accountID: account ?? otherAccount)
+        }
     }
 }

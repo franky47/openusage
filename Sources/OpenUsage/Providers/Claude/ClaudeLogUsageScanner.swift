@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Builds daily token/cost estimates for Claude by scanning Claude Code's local session logs
@@ -34,9 +35,13 @@ actor ClaudeLogUsageScanner {
     /// also owns the default home's sessions that record no account, which is how plain terminal
     /// sessions look; Desktop-indexed sessions stay excluded.
     private let currentDefaultLoginIdentity: @Sendable () -> String?
-    private var sessionOwnership: [String: (
-        size: Int, mtime: Date, identity: ClaudeSessionIdentity
-    )] = [:]
+    private let ownershipCache: ClaudeSessionOwnershipCache
+    private var sessionOwnership: [String: ClaudeSessionOwnershipCache.Record] = [:]
+    private var sessionOwnershipLoaded = false
+    /// The logs this pass searched or looked up, and those it searched: a save keeps the first and
+    /// writes the second over what other cards saved meanwhile.
+    private var seenOwnershipPaths: Set<String> = []
+    private var changedOwnershipPaths: Set<String> = []
 
     private let readOwnershipData: @Sendable (URL) throws -> Data
 
@@ -80,7 +85,8 @@ actor ClaudeLogUsageScanner {
         additionalConfigDirectories: [String] = [],
         readOwnershipData: @escaping @Sendable (URL) throws -> Data = {
             try Data(contentsOf: $0, options: .mappedIfSafe)
-        }
+        },
+        ownershipCache: ClaudeSessionOwnershipCache = .shared
     ) {
         precondition(cacheIdentityOverride?.isEmpty != true)
         self.environment = environment
@@ -97,6 +103,7 @@ actor ClaudeLogUsageScanner {
             return identityKey
         }
         self.readOwnershipData = readOwnershipData
+        self.ownershipCache = ownershipCache
     }
 
     /// Scan the last `daysBack` days of Claude logs. Returns `nil` when no Claude data directory or
@@ -347,6 +354,7 @@ actor ClaudeLogUsageScanner {
                 }
             }
         }
+        saveSessionOwnershipIfChanged()
         return ownedFiles
     }
 
@@ -403,21 +411,71 @@ actor ClaudeLogUsageScanner {
     private func sessionIdentity(
         _ file: JSONLScanning.DiscoveredFile
     ) -> ClaudeSessionIdentity? {
-        if let cached = sessionOwnership[file.path],
-           cached.size == file.size, cached.mtime == file.mtime
-        {
-            return cached.identity
+        if !sessionOwnershipLoaded {
+            sessionOwnership = ownershipCache.load()
+            sessionOwnershipLoaded = true
+        }
+        seenOwnershipPaths.insert(file.path)
+        let cached = sessionOwnership[file.path]
+        if let cached, cached.size == file.size, cached.mtime == file.mtime {
+            return cached.currentIdentity
         }
 
         do {
             let data = try readOwnershipData(URL(fileURLWithPath: file.path))
-            guard let identity = ClaudeSessionIdentity.parse(data), !Task.isCancelled else { return nil }
-            sessionOwnership[file.path] = (file.size, file.mtime, identity)
-            return identity
+            // A log that only grew is searched from the end of its last searched line. The record keeps
+            // whole lines only: the unfinished last line counts for this pass, and is searched again.
+            let resumed = cached.flatMap { Self.searchedBytes(of: $0, stillLeading: data) }
+            let start = data.startIndex + (resumed ?? 0)
+            let wholeEnd = max(start, data.lastIndex(of: UInt8(ascii: "\n")).map { $0 + 1 } ?? start)
+            guard let newLines = ClaudeSessionIdentity.parse(data[start..<wholeEnd]),
+                  let unfinished = ClaudeSessionIdentity.parse(data[wholeEnd...]),
+                  !Task.isCancelled
+            else { return nil }
+            let whole = resumed == nil ? newLines : (cached?.identity.combined(with: newLines) ?? newLines)
+            let current = whole.combined(with: unfinished)
+            let searched = wholeEnd - data.startIndex
+            sessionOwnership[file.path] = ClaudeSessionOwnershipCache.Record(
+                size: file.size, mtime: file.mtime, searchedBytes: searched,
+                tailDigest: Self.tailDigest(of: data, endingAt: searched), identity: whole, currentIdentity: current
+            )
+            changedOwnershipPaths.insert(file.path)
+            return current
         } catch {
             AppLog.warn(LogTag.plugin("claude"), "Failed to read Claude session ownership from \(file.path): \(error)")
             return nil
         }
+    }
+
+    /// Where an earlier search of this log stopped, if the log still starts with what was searched.
+    private static func searchedBytes(
+        of record: ClaudeSessionOwnershipCache.Record, stillLeading data: Data
+    ) -> Int? {
+        guard record.searchedBytes <= data.count,
+              tailDigest(of: data, endingAt: record.searchedBytes) == record.tailDigest
+        else { return nil }
+        return record.searchedBytes
+    }
+
+    private static func tailDigest(of data: Data, endingAt offset: Int) -> Data {
+        let end = data.startIndex + offset
+        return Data(SHA256.hash(data: data[max(data.startIndex, end - ClaudeSessionOwnershipCache.tailLength)..<end]))
+    }
+
+    /// Writes this pass's searches over the latest saved records, which other Claude cards may have
+    /// added to. A record drops once no pass uses it and its log is older than the scan window plus a
+    /// margin; an old parent log that a recent subagent still uses stays.
+    private func saveSessionOwnershipIfChanged() {
+        let seen = seenOwnershipPaths
+        seenOwnershipPaths = []
+        guard !changedOwnershipPaths.isEmpty else { return }
+        var latest = ownershipCache.load()
+        for path in changedOwnershipPaths { latest[path] = sessionOwnership[path] }
+        changedOwnershipPaths = []
+        let cutoff = Date().addingTimeInterval(-JSONLScanCachePaths.staleIdentityRetention)
+        latest = latest.filter { seen.contains($0.key) || $0.value.mtime >= cutoff }
+        ownershipCache.save(latest)
+        sessionOwnership = latest.merging(sessionOwnership.filter { seen.contains($0.key) }) { _, mine in mine }
     }
 
     // MARK: - Line parsing
