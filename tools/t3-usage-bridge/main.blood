@@ -57,7 +57,7 @@ pub fn run(args: Args, home: Option<str>, now_ns: i64) -> u8 needs { std.sys.Fs,
     }
     let posted = send_readings(args, latest_readings(scan.readings))
     let checked = match detect_drift(scan) {
-        .Some(drift) => handle_drift(args, home, drift),
+        .Some(drift) => handle_drift(args, home, drift, now_ns),
         .None => 0,
     }
     std.num.max(posted, checked)
@@ -73,7 +73,7 @@ priv fn send_readings(args: Args, readings: Vec<Reading>) -> u8 needs { std.sys.
     post(args.url, body, readings)
 }
 
-priv fn handle_drift(args: Args, home: Option<str>, drift: Drift) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+priv fn handle_drift(args: Args, home: Option<str>, drift: Drift, now_ns: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let version = match home {
         .Some(home_dir) => t3_version(std.path.join(home_dir, RUNTIME_UNDER_HOME)),
         .None => "unknown",
@@ -95,7 +95,7 @@ priv fn handle_drift(args: Args, home: Option<str>, drift: Drift) -> u8 needs { 
         (.None, .Some(home_dir)) => std.path.join(home_dir, T3_UNDER_HOME),
         (.None, .None) => "t3",
     }
-    report_drift(drift, state_dir, version, Fixer { t3: t3.clone(), repo: args.repo.clone(), base: args.base.clone() })
+    report_drift(drift, state_dir, version, Fixer { t3: t3.clone(), repo: args.repo.clone(), base: args.base.clone(), started_secs: now_ns / 1_000_000_000 })
 }
 
 priv fn post(base_url: str, body: str, readings: [Reading]) -> u8 needs { std.sys.Stdio, http.Client } {

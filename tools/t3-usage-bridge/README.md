@@ -48,12 +48,15 @@ The tool notices when T3 Code changes its log format:
   Claude doesn't send a rate-limit event with every turn: real logs show up to 18 turns in a row without one.
 
 It then writes one line to its log, and starts a T3 Code thread in the OpenUsage project with `t3 thread start`.
-The thread works in a new worktree from the commit the installed tool was built from: it adds fixtures and tests for the new format, fixes the parser, and commits on a local branch, `t3-usage-bridge/fix-<commit>`.
-Reviewer agents then review the commit, for up to 5 rounds. When a round is clean and every check passes, the thread fast-forwards the main checkout's branch to the fix and runs `install.sh`. It never pushes.
-It stops and leaves the branch for you when the reviews don't come clean, the main checkout has uncommitted changes, or the fix changes files outside this folder.
+The thread works in a new worktree, on a branch that starts at the main checkout's branch tip: it adds fixtures and tests for the new format, fixes the parser, and commits on a local branch, `t3-usage-bridge/fix-<commit>-<time>`.
+Reviewer agents then review the commit, for up to 5 rounds; a clean round counts only for the exact commit that lands.
+The thread then fast-forwards the main checkout's branch to the fix, runs `install.sh`, and checks that self-healing is still on. It never pushes.
+It stops and leaves the branch for you when the reviews don't come clean, the main checkout has uncommitted changes or moved to another branch, or the fix changes files outside this folder.
+
+The thread must run without approval prompts. T3 Code starts it with the OpenUsage project's default permission mode, so set that to **Full access** (Settings → Threads → New threads → Permissions, or the project's own setting). In a lower mode, the thread waits for you at its first git or install command.
 The prompt is in [`fix_prompt.blood`](fix_prompt.blood).
 
-`install.sh` passes the main OpenUsage checkout with `--repo` and the build's commit with `--base`. It leaves self-healing off, and says why, when the bridge has changes that aren't committed, or when T3 Code isn't running or has no project for the checkout. Without `--repo`, the tool only logs the change.
+`install.sh` passes the main OpenUsage checkout with `--repo` and the build's commit with `--base`. It leaves self-healing off, and says why, when the bridge has changes that aren't committed, when the main checkout's branch has no bridge yet, or when T3 Code isn't running or has no project for the checkout. Without `--repo`, the tool only logs the change.
 
 A rate-limit event that carries only a status is valid, so it never counts as a format change. A format change that turns every event into that shape goes unseen.
 The tool finds lines by their exact JSON text, as T3 Code writes it today (no spaces). If T3 Code starts to add spaces in its JSON, the tool finds no lines and can't tell that the format changed.

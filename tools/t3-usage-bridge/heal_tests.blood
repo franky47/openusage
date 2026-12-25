@@ -56,9 +56,9 @@ test "a missing t3 command is logged" {
 
 test "the fix prompt names the version, the problem and the guard rails" {
     let prompt = fix_prompt(.UnreadableLines, "5.0", "abc123", "/repo")
-    assert prompt.contains("built from commit abc123") && prompt.contains("~/.blood/bin/blood") && prompt.contains("main checkout (/repo)")
-    assert prompt.contains("merge --ff-only") && prompt.contains("Do not push") && prompt.contains("at most 5 rounds")
-    assert fix_branch("0123456789abcdef") == "t3-usage-bridge/fix-0123456789ab" && fix_branch("abc") == "t3-usage-bridge/fix-abc"
+    assert prompt.contains("built from commit abc123") && prompt.contains("~/.blood/bin/blood") && prompt.contains("The main checkout is /repo")
+    assert prompt.contains("merge --ff-only") && prompt.contains("Do not push") && prompt.contains("at most 5 rounds") && prompt.contains("--base` with the landed commit")
+    assert fix_branch("0123456789abcdef", 1767000000) == "t3-usage-bridge/fix-0123456789ab-1767000000" && fix_branch("abc", 0) == "t3-usage-bridge/fix-abc-0"
     assert prompt.starts_with("T3 Code 5.0 changed the format of its provider logs: the newest rate_limit_event lines no longer parse, or have windows the bridge doesn't know.")
     assert fix_title("5.0") == "Fix the T3 usage bridge parser for T3 Code 5.0"
 }
@@ -74,4 +74,9 @@ test "a new T3 Code version starts no second thread for the same build" {
         assert log.contains("thread-in-/repo-from-abc123") && log.contains("thread-in-/repo-from-def456")
         assert std.sys.Fs.read_text(std.path.join("/state", REPORTED_FILE))? == "abc123\ndef456\n"
     }
+}
+
+test "the fix prompt points at the lines each problem left" {
+    assert fix_prompt(.UnreadableLines, "5.0", "abc123", "/repo").contains("Skip only status-only events that the current parser accepts")
+    assert fix_prompt(.NoRateLimitLines, "5.0", "abc123", "/repo").contains("Don't search for the old `rate_limit_event` marker")
 }

@@ -18,6 +18,8 @@ pub struct Fixer {
     pub repo: Option<str>,
     /// The commit the fix worktree starts from. It must hold the installed bridge's source.
     pub base: str,
+    /// When this run started, in seconds: it names the fix thread's branch.
+    pub started_secs: i64 = 0,
 }
 
 /// `serverVersion` from T3 Code's `server-runtime.json`, or `unknown`.
@@ -62,12 +64,12 @@ pub fn report_drift(drift: Drift, state_dir: str, version: str, fixer: Fixer) ->
         std.sys.Stdio.eprintln("$problem Self-healing is off: pass --repo with the OpenUsage checkout.")
         return 1
     }
-    start_fix_thread(fixer.t3, repo, fixer.base, drift, version, problem)
+    start_fix_thread(fixer.t3, repo, fixer.base, fixer.started_secs, drift, version, problem)
 }
 
-priv fn start_fix_thread(t3: str, repo: str, base: str, drift: Drift, version: str, problem: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+priv fn start_fix_thread(t3: str, repo: str, base: str, started_secs: i64, drift: Drift, version: str, problem: str) -> u8 needs { std.sys.Stdio, std.sys.Process } {
     let cmd = std.sys.command(t3)
-    for a in ["thread", "start", repo.clone(), fix_prompt(drift, version, base, repo), "--worktree", base.clone(), "--title", fix_title(version), "--branch", fix_branch(base)] {
+    for a in ["thread", "start", repo.clone(), fix_prompt(drift, version, base, repo), "--worktree", base.clone(), "--title", fix_title(version), "--branch", fix_branch(base, started_secs)] {
         std.sys.arg(mut cmd, a)
     }
     std.sys.timeout(mut cmd, T3_TIMEOUT_NS)

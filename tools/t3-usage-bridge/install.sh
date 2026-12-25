@@ -18,6 +18,8 @@ base=$(git -C "$here" rev-parse HEAD)
 heal=no
 if ! git -C "$here" diff --quiet HEAD -- . || [ -n "$(git -C "$here" ls-files --others --exclude-standard -- .)" ]; then
     echo "Self-healing is off: commit the bridge's changes first, so the fix thread starts from this source."
+elif ! git -C "$repo" cat-file -e "HEAD:tools/t3-usage-bridge/reading.blood" 2>/dev/null; then
+    echo "Self-healing is off: the branch checked out in $repo has no bridge yet, and fix threads start from it."
 elif ! "$t3" thread list --project "$repo" >/dev/null 2>&1; then
     echo "Self-healing is off: T3 Code isn't running, or has no project for $repo."
 else
