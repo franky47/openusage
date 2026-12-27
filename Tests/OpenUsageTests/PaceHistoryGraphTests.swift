@@ -10,28 +10,30 @@ final class PaceHistoryGraphTests: XCTestCase {
 
     // MARK: - Span
 
-    func testItSpansTheLastWindowThisWindowAndTheNextOne() throws {
+    func testNowIsInTheCenterWithOnePeriodOnEachSide() throws {
         let graph = try claudeGraph()
 
-        XCTAssertEqual(graph.span, utc("2026-12-15T04:00:00Z")...utc("2027-01-05T04:00:00Z"))
+        XCTAssertEqual(graph.span, utc("2026-12-16T04:00:00Z")...utc("2026-12-30T04:00:00Z"))
         XCTAssertEqual(graph.windowStarts, [utc("2026-12-22T04:00:00Z"), utc("2026-12-29T04:00:00Z")])
     }
 
-    func testItStartsWithTheWholeLastWindowWhenWindowsDoNotTouch() throws {
-        let graph = try claudeGraph(records: [
-            reading("2026-12-14T09:00:00Z", used: 10, resetsAt: "2026-12-20T09:00:00Z"),
-            reading("2026-12-20T09:10:00Z", used: 0, resetsAt: nil)
-        ])
+    func testAResetMoreThanOnePeriodAwayWidensBothSides() throws {
+        let month = PacePlanner.Window(resetsAt: utc("2027-01-23T04:00:00Z"), period: 30 * 24 * 60 * 60)
+        let graph = PaceHistoryGraph(
+            resource: "premiumCredits", used: 0, window: month,
+            plan: try XCTUnwrap(PacePlanner.LimitPlan(plainWindow: month, at: utc(now))),
+            records: [], now: utc(now), calendar: Fixture.paris
+        )
 
-        XCTAssertEqual(graph.span.lowerBound, utc("2026-12-13T09:00:00Z"))
+        XCTAssertEqual(graph.span, utc("2026-11-22T04:00:00Z")...utc("2027-01-23T04:00:00Z"))
     }
 
-    func testAWindowFromLongAgoIsNotTheLastWindow() throws {
+    func testAWindowFromLongAgoStaysOut() throws {
         let graph = try claudeGraph(records: [
-            reading("2026-12-01T09:00:00Z", used: 10, resetsAt: "2026-12-07T09:00:00Z")
+            reading("2026-12-14T09:00:00Z", used: 10, resetsAt: "2026-12-16T03:00:00Z")
         ])
 
-        XCTAssertEqual(graph.span.lowerBound, utc("2026-12-15T04:00:00Z"))
+        XCTAssertEqual(graph.pace.first?.first?.time, utc("2026-12-22T04:00:00Z"))
         XCTAssertEqual(graph.used, [])
     }
 
@@ -63,6 +65,16 @@ final class PaceHistoryGraphTests: XCTestCase {
         ])
     }
 
+    func testTheUsedLineStartsAtTheEdgeWhenAReadingCameJustBefore() throws {
+        let graph = try claudeGraph(records: [
+            reading("2026-12-16T03:50:00Z", used: 70), reading("2026-12-16T04:20:00Z", used: 90)
+        ])
+
+        assertSegments(graph.used, [[
+            ("2026-12-16T04:00:00Z", 70), ("2026-12-16T04:20:00Z", 70), ("2026-12-16T04:20:00Z", 90)
+        ]])
+    }
+
     func testUsedIsAShareOfTheLimitAndStaysOnTheGraph() throws {
         let graph = try claudeGraph(records: [
             reading("2026-12-20T00:00:00Z", used: 25, limit: 50),
@@ -86,9 +98,9 @@ final class PaceHistoryGraphTests: XCTestCase {
         ])
 
         assertSegments(graph.pace, [
-            [("2026-12-15T04:00:00Z", 0), ("2026-12-18T16:00:00Z", 50), ("2026-12-22T04:00:00Z", 100)],
+            [("2026-12-16T04:00:00Z", 14.286), ("2026-12-18T16:00:00Z", 50), ("2026-12-22T04:00:00Z", 100)],
             [("2026-12-22T04:00:00Z", 0), (now, 14.286), ("2026-12-29T04:00:00Z", 100)],
-            [("2026-12-29T04:00:00Z", 0), ("2027-01-05T04:00:00Z", 100)]
+            [("2026-12-29T04:00:00Z", 0), ("2026-12-30T04:00:00Z", 14.286)]
         ])
         XCTAssertEqual(graph.doubleQuotas, [])
     }
@@ -143,7 +155,7 @@ final class PaceHistoryGraphTests: XCTestCase {
         assertSegments(graph.pace, [
             [("2026-12-24T04:00:00Z", 0), ("2026-12-25T04:00:00Z", 60)],
             [("2026-12-26T04:00:00Z", 40), ("2026-12-29T04:00:00Z", 100)],
-            [("2026-12-29T04:00:00Z", 0), ("2027-01-03T04:00:00Z", 100)]
+            [("2026-12-29T04:00:00Z", 0), ("2026-12-31T04:00:00Z", 40)]
         ])
     }
 
@@ -156,7 +168,7 @@ final class PaceHistoryGraphTests: XCTestCase {
         assertSegments(graph.pace, [
             [("2026-12-22T04:00:00Z", 0), (now, 31.795), (target, 100)],
             [(target, 0), ("2026-12-29T04:00:00Z", 100)],
-            [("2026-12-29T04:00:00Z", 0), ("2027-01-05T04:00:00Z", 100)]
+            [("2026-12-29T04:00:00Z", 0), ("2026-12-30T04:00:00Z", 14.286)]
         ])
         XCTAssertEqual(graph.bankedResets, [.init(time: utc(target), use: .planned)])
         XCTAssertEqual(graph.doubleQuotas, [utc("2026-12-22T04:00:00Z")])
@@ -171,9 +183,8 @@ final class PaceHistoryGraphTests: XCTestCase {
 
         assertSegments(graph.pace, [
             [("2026-12-20T13:49:28Z", 0), ("2026-12-21T20:21:25Z", 24.008), (target, 100)],
-            [(target, 0), ("2027-01-01T21:00:00Z", 100)]
+            [(target, 0), ("2026-12-28T20:21:25Z", 42.474)]
         ])
-        XCTAssertEqual(graph.span.upperBound, utc("2027-01-01T21:00:00Z"))
         XCTAssertEqual(graph.windowStarts, [utc("2026-12-20T13:49:28Z")], "the banked reset marks that start")
         XCTAssertEqual(graph.bankedResets, [.init(time: utc(target), use: .planned)])
         XCTAssertEqual(graph.doubleQuotas, [])
@@ -207,10 +218,52 @@ final class PaceHistoryGraphTests: XCTestCase {
             ]
         )
 
-        XCTAssertEqual(graph.span.lowerBound, utc("2026-12-14T21:42:28Z"))
         assertSegments([graph.pace[0]], [[("2026-12-14T21:42:28Z", 0), ("2026-12-19T21:42:28Z", 71.429)]])
-        XCTAssertEqual(graph.windowStarts, [utc("2026-12-20T13:49:28Z"), utc("2026-12-27T13:49:28Z")])
+        XCTAssertEqual(graph.windowStarts, [
+            utc("2026-12-14T21:42:28Z"), utc("2026-12-20T13:49:28Z"), utc("2026-12-27T13:49:28Z")
+        ])
         XCTAssertEqual(graph.bankedResets, [.init(time: utc(use), use: .used)])
+    }
+
+    func testEveryPastWindowInViewHasItsPaceLine() throws {
+        let graph = try claudeGraph(records: [
+            reading("2026-12-17T04:00:00Z", used: 90, resetsAt: "2026-12-20T16:00:00Z"),
+            reading("2026-12-18T04:00:00Z", used: 5, resetsAt: "2026-12-24T16:00:00Z"),
+            reading("2026-12-19T04:00:00Z", used: 80, resetsAt: "2026-12-24T16:00:00Z"),
+            reading("2026-12-22T05:00:00Z", used: 1)
+        ])
+
+        assertSegments(Array(graph.pace.prefix(2)), [
+            [("2026-12-16T04:00:00Z", 35.714), ("2026-12-17T04:00:00Z", 50)],
+            [("2026-12-17T16:00:00Z", 0), ("2026-12-18T04:00:00Z", 7.143), ("2026-12-19T04:00:00Z", 21.429)]
+        ])
+        XCTAssertEqual(graph.windowStarts, [
+            utc("2026-12-17T16:00:00Z"), utc("2026-12-22T04:00:00Z"), utc("2026-12-29T04:00:00Z")
+        ])
+    }
+
+    func testAPlanChangeInThisWindowStaysOutOfAWindowThatEndedEarly() throws {
+        let graph = try claudeGraph(records: [
+            reading("2026-12-19T04:00:00Z", used: 80, resetsAt: "2026-12-24T00:00:00Z"),
+            reading("2026-12-22T05:00:00Z", used: 1),
+            .anchor(.init(at: utc("2026-12-22T16:00:00Z"), cardID: "claude", resource: "weekly", value: 40, used: 1))
+        ])
+
+        assertSegments(Array(graph.pace.prefix(1)), [
+            [("2026-12-17T00:00:00Z", 0), ("2026-12-19T04:00:00Z", 30.952)]
+        ])
+    }
+
+    func testAResetTimeThatSlidesGivesOnePastWindow() throws {
+        let graph = try claudeGraph(records: [
+            reading("2026-12-20T04:00:00Z", used: 30, resetsAt: "2026-12-22T04:00:00Z"),
+            reading("2026-12-20T16:00:00Z", used: 30, resetsAt: "2026-12-22T16:00:00Z"),
+            reading("2026-12-21T04:00:00Z", used: 30, resetsAt: "2026-12-23T04:00:00Z"),
+            reading("2026-12-22T05:00:00Z", used: 1)
+        ])
+
+        XCTAssertEqual(graph.windowStarts, [utc("2026-12-22T04:00:00Z"), utc("2026-12-29T04:00:00Z")])
+        XCTAssertEqual(graph.pace.count, 3)
     }
 
     func testAClaudeResetKeepsTheWindowStartNextToIt() throws {
@@ -332,19 +385,19 @@ final class PaceHistoryGraphTests: XCTestCase {
         XCTAssertEqual(try claudeGraph(used: 12.6).summary, "13% used, pace 14%")
     }
 
-    func testLabelsOfBankedResets() {
+    func testOnlyAPlannedResetHasALabel() {
         let target = utc("2026-12-25T07:29:00Z")
         let weekday = target.formatted(.dateTime.weekday(.abbreviated))
         let time = TimeFormatSetting.current.shortTime(target)
 
         XCTAssertEqual(PaceHistoryGraph.BankedReset(time: target, use: .planned).label, "use by \(weekday) \(time)")
-        XCTAssertEqual(PaceHistoryGraph.BankedReset(time: target, use: .used).label, "used")
+        XCTAssertNil(PaceHistoryGraph.BankedReset(time: target, use: .used).label)
     }
 
     func testTicksAreNoonOnLongSpansAndFullHoursOnShortOnes() throws {
         XCTAssertEqual(try claudeGraph().ticks, [
-            utc("2026-12-17T11:00:00Z"), utc("2026-12-23T11:00:00Z"),
-            utc("2026-12-28T11:00:00Z"), utc("2027-01-02T11:00:00Z")
+            utc("2026-12-17T11:00:00Z"), utc("2026-12-21T11:00:00Z"),
+            utc("2026-12-24T11:00:00Z"), utc("2026-12-28T11:00:00Z")
         ])
 
         let session = PacePlanner.Window(resetsAt: utc("2026-12-23T07:00:00Z"), period: 5 * 60 * 60)
@@ -354,40 +407,24 @@ final class PaceHistoryGraphTests: XCTestCase {
             records: [], now: utc(now), calendar: Fixture.paris
         )
         XCTAssertEqual(graph.ticks, [
-            utc("2026-12-22T22:00:00Z"), utc("2026-12-23T02:00:00Z"),
-            utc("2026-12-23T06:00:00Z"), utc("2026-12-23T10:00:00Z")
+            utc("2026-12-23T00:00:00Z"), utc("2026-12-23T02:00:00Z"),
+            utc("2026-12-23T05:00:00Z"), utc("2026-12-23T07:00:00Z")
         ])
     }
 
+    func testADailyLimitHasDatesOnItsTicks() throws {
+        let day = PacePlanner.Window(resetsAt: utc("2026-12-23T16:00:00Z"), period: 24 * 60 * 60)
+        let graph = PaceHistoryGraph(
+            resource: "daily", used: 0, window: day,
+            plan: try XCTUnwrap(PacePlanner.LimitPlan(plainWindow: day, at: utc(now))),
+            records: [], now: utc(now), calendar: Fixture.paris
+        )
+
+        XCTAssertEqual(graph.ticks, [utc("2026-12-22T11:00:00Z"), utc("2026-12-23T11:00:00Z")])
+        XCTAssertEqual(graph.ticks.map(graph.tickLabel), graph.ticks.map(Formatters.monthDayLabel))
+    }
+
     // MARK: - Label placement
-
-    func testAResetLabelStartsRightOfItsLineAndSlidesLeftOnlyToFit() {
-        XCTAssertEqual(resetLabels(at: [10, 100, 380], widths: [20, 60, 60]), [13...33, 103...163, 340...400])
-    }
-
-    func testResetLabelsKeepAGapBetweenThem() {
-        XCTAssertEqual(resetLabels(at: [100, 130], widths: [60, 60]), [70...130, 133...193])
-        XCTAssertEqual(resetLabels(at: [330, 370], widths: [60, 60]), [277...337, 340...400])
-    }
-
-    func testResetLabelsNearTheLeftEdgeMoveRightToMakeRoom() {
-        XCTAssertEqual(resetLabels(at: [10, 40], widths: [60, 60]), [0...60, 63...123])
-    }
-
-    func testAResetLabelWithoutRoomInThePlotGoesAway() {
-        XCTAssertEqual(resetLabels(at: [10, 40], widths: [250, 250]), [13...263, nil])
-    }
-
-    func testALabelThatFitsExactlyStays() {
-        let labels = PaceHistoryLabels.resets(at: [32, 32, 412], widths: [100.3, 100.3, 173.4], in: 32...412, gap: 3)
-
-        XCTAssertEqual(labels.compactMap { $0 }.count, 3)
-        XCTAssertEqual(resetLabels(at: [300, 390], widths: [64.1, 40.2]).compactMap { $0 }.count, 2)
-    }
-
-    func testALabelThatGoesAwayLeavesNoRoomTaken() {
-        XCTAssertEqual(resetLabels(at: [100, 200], widths: [20, 500]), [103...123, nil])
-    }
 
     func testAResetInTheNextWindowKeepsItsLabel() throws {
         try assertResetLabelsFit(
@@ -397,37 +434,11 @@ final class PaceHistoryGraphTests: XCTestCase {
 
     func testTwoPlannedResetsKeepTheirLabels() throws {
         try assertResetLabelsFit(
-            claudeGraph(resets: [
+            claudeGraph(now: "2026-12-25T10:00:00Z", resets: [
                 Fixture.weekly("2026-12-26T07:59:00Z"), Fixture.weekly("2027-01-01T07:59:00Z", id: "weekly#2")
             ]),
             count: 2
         )
-    }
-
-    func testTheQuotaLabelStartsRightOfItsWindowStart() {
-        XCTAssertEqual(quotaLabel(after: 100, before: 220, avoiding: []), 103...143)
-        XCTAssertEqual(quotaLabel(after: 100, before: 220, avoiding: [146...200]), 103...143)
-    }
-
-    func testTheQuotaLabelMovesRightOfResetLabelsAndNeverLeftOfItsWindowStart() {
-        XCTAssertEqual(quotaLabel(after: 100, before: 220, avoiding: [110...130]), 133...173)
-        XCTAssertEqual(quotaLabel(after: 100, before: 220, avoiding: [80...102, 145...170]), 173...213)
-        XCTAssertNil(quotaLabel(after: 100, before: 220, avoiding: [110...190]))
-    }
-
-    func testTheQuotaLabelStaysBeforeTheNextWindowStart() {
-        XCTAssertEqual(quotaLabel(after: 100, before: 143, avoiding: []), 103...143)
-        XCTAssertNil(quotaLabel(after: 100, before: 142, avoiding: []))
-    }
-
-    private func resetLabels(at lines: [CGFloat], widths: [CGFloat]) -> [ClosedRange<CGFloat>?] {
-        PaceHistoryLabels.resets(at: lines, widths: widths, in: 0...400, gap: 3)
-    }
-
-    private func quotaLabel(
-        after start: CGFloat, before end: CGFloat, avoiding resets: [ClosedRange<CGFloat>]
-    ) -> ClosedRange<CGFloat>? {
-        PaceHistoryLabels.quota(after: start, before: end, width: 40, avoiding: resets, gap: 3)
     }
 
     private func assertResetLabelsFit(

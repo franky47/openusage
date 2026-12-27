@@ -1,6 +1,6 @@
 import Foundation
 
-/// What the pace history popover draws for one limit: its last window, this one and the next one.
+/// What the pace history popover draws for one limit: one window period before now, and one after.
 /// All values are percent of the limit, 0 to 100.
 ///
 /// The past comes from the recorded history, because the planner can't redraw a plan that ended.
@@ -13,9 +13,9 @@ struct PaceHistoryGraph: Equatable {
         let time: Date
         let use: Use
 
-        var label: String {
+        var label: String? {
             switch use {
-            case .used: "used"
+            case .used: nil
             case .planned: "use by \(PaceHistoryGraph.dayAndTime(time))"
             }
         }
@@ -44,27 +44,26 @@ struct PaceHistoryGraph: Equatable {
         records: [UsageHistoryRecord], now: Date, calendar: Calendar
     ) {
         let history = PaceHistoryWindows(resource: resource, records: records)
-        let past = history.windows(before: window)
+        let reach = max(window.period, window.resetsAt.timeIntervalSince(now))
+        let span = now.addingTimeInterval(-reach)...now.addingTimeInterval(reach)
+        let past = history.windows(before: window, since: span.lowerBound)
         let isStarted = !(used == 0 && history.readings.last?.isUnstarted == true)
         let planned = isStarted ? PaceHistoryWindow.planned(plan, window: window, history: history, now: now) : []
-        let start = past.last.map(\.window.start) ?? window.start.addingTimeInterval(-window.period)
-        let end = planned.last?.corners.last?.time ?? window.resetsAt.addingTimeInterval(window.period)
-        let span = start...max(start, end)
         let windows = past + planned
 
         let bankedResets = (
             history.usedResets.map { BankedReset(time: $0, use: .used) }
                 + Self.upcoming(plan).map { BankedReset(time: $0.target, use: .planned) }
         ).filter { span.contains($0.time) }
-        let tooClose = end.timeIntervalSince(start) / 200
+        let tooClose = reach / 100
 
         self.span = span
         self.now = now
         summary = "\(Int(used.rounded()))% used, pace \(Int(plan.pace.rounded()))%"
-        self.used = Self.steps(history.readings.filter { span.contains($0.at) }, used: used, now: now)
-        pace = windows.flatMap { Self.climbs($0.corners) }
+        self.used = Self.steps(history.readings, used: used, now: now).compactMap { Self.cut($0, to: span) }
+        pace = windows.flatMap { Self.climbs($0.corners) }.compactMap { Self.cut($0, to: span) }
         windowStarts = windows.map(\.window.start).filter { time in
-            time > start
+            time > span.lowerBound && time < span.upperBound
                 && !history.usedCredits.contains { abs($0.timeIntervalSince(time)) < tooClose }
                 && !bankedResets.contains { $0.use == .planned && $0.time == time }
         }
@@ -120,6 +119,21 @@ struct PaceHistoryGraph: Equatable {
         }
     }
 
+    private static func cut(_ segment: Segment, to span: ClosedRange<Date>) -> Segment? {
+        let points = [crossing(of: segment, at: span.lowerBound)]
+            + segment.filter { span.contains($0.time) }
+            + [crossing(of: segment, at: span.upperBound)]
+        let inside = points.compactMap { $0 }
+        return inside.isEmpty ? nil : inside
+    }
+
+    private static func crossing(of segment: Segment, at time: Date) -> PacePlanner.LinePoint? {
+        zip(segment, segment.dropFirst()).first { $0.time < time && time < $1.time }.map { before, after in
+            let share = time.timeIntervalSince(before.time) / after.time.timeIntervalSince(before.time)
+            return .init(time: time, value: before.value + share * (after.value - before.value))
+        }
+    }
+
     private static func ticks(in span: ClosedRange<Date>, calendar: Calendar) -> [Date] {
         let count = 4
         let length = span.upperBound.timeIntervalSince(span.lowerBound)
@@ -135,7 +149,7 @@ struct PaceHistoryGraph: Equatable {
     }
 
     private static func usesDays(_ span: ClosedRange<Date>) -> Bool {
-        span.upperBound.timeIntervalSince(span.lowerBound) > 2 * 24 * 60 * 60
+        span.upperBound.timeIntervalSince(span.lowerBound) > 24 * 60 * 60
     }
 
     func tickLabel(_ tick: Date) -> String {
@@ -146,6 +160,18 @@ struct PaceHistoryGraph: Equatable {
 /// Places the labels of vertical lines, right of their line and with a gap between them.
 enum PaceHistoryLabels {
     private static let roundingTolerance: CGFloat = 0.01
+
+    /// Keeps the labels right of `usedResets`, or uses the whole bounds when they don't all fit there.
+    static func resets(
+        at lines: [CGFloat], widths: [CGFloat], in bounds: ClosedRange<CGFloat>, after usedResets: CGFloat?, gap: CGFloat
+    ) -> [ClosedRange<CGFloat>?] {
+        if let usedResets, usedResets + gap < bounds.upperBound {
+            let start = max(bounds.lowerBound, usedResets + gap)
+            let labels = resets(at: lines, widths: widths, in: start...bounds.upperBound, gap: gap)
+            if !labels.contains(nil) { return labels }
+        }
+        return resets(at: lines, widths: widths, in: bounds, gap: gap)
+    }
 
     /// `lines` go left to right. A label starts right of its line, slides left when the labels after it
     /// need the room, and right again when the left bound or the label before it needs the room.
@@ -177,6 +203,17 @@ enum PaceHistoryLabels {
             guard placed + width <= bounds.upperBound + roundingTolerance else { return nil }
             start = placed + width + gap
             return placed...(placed + width)
+        }
+    }
+
+    /// Groups the marks at `centers`, left to right. A mark joins the group of the one before if they touch.
+    static func touching(_ centers: [CGFloat], width: CGFloat) -> [[CGFloat]] {
+        centers.sorted().reduce(into: []) { groups, center in
+            if let last = groups.last?.last, center - last <= width {
+                groups[groups.count - 1].append(center)
+            } else {
+                groups.append([center])
+            }
         }
     }
 

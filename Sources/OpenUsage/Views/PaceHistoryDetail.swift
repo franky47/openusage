@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The popover behind a limit's pace text: usage against the pace line over three windows.
+/// The popover behind a limit's pace text: usage against the pace line, with now in the center.
 struct PaceHistoryDetail: View {
     let title: String
     let graph: PaceHistoryGraph
@@ -8,7 +8,7 @@ struct PaceHistoryDetail: View {
     var onHoverChange: (Bool) -> Void = { _ in }
 
     static let width: CGFloat = 440
-    private static let chartHeight: CGFloat = 170
+    private static let chartHeight: CGFloat = 174
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -37,9 +37,11 @@ struct PaceHistoryDetail: View {
 private struct PaceHistoryChart: View {
     let graph: PaceHistoryGraph
 
-    private static let insets = EdgeInsets(top: 16, leading: 32, bottom: 18, trailing: 4)
+    private static let insets = EdgeInsets(top: 20, leading: 32, bottom: 18, trailing: 4)
     private static let labelGap: CGFloat = 3
     private static let unusedWidth: CGFloat = 6
+    private static let usedResetRadius: CGFloat = 3.5
+    private static let usedResetLineWidth: CGFloat = 1.5
 
     var body: some View {
         Canvas { context, size in
@@ -73,9 +75,9 @@ private struct PaceHistoryChart: View {
             with: .color(.primary.opacity(0.04))
         )
         for tick in graph.ticks {
-            context.draw(
-                label(graph.tickLabel(tick)), at: .init(x: x(tick, in: plot), y: plot.maxY + 5), anchor: .top
-            )
+            let label = context.resolve(label(graph.tickLabel(tick)))
+            let rightmost = plot.maxX + Self.insets.trailing - width(of: label) / 2
+            context.draw(label, at: .init(x: min(x(tick, in: plot), rightmost), y: plot.maxY + 5), anchor: .top)
         }
     }
 
@@ -134,13 +136,16 @@ private struct PaceHistoryChart: View {
     }
 
     private func drawLabels(in context: GraphicsContext, plot: CGRect) {
-        let resets = graph.bankedResets.map { context.resolve(label($0.label, style: Self.color(of: $0))) }
-        let resetSpaces = PaceHistoryLabels.resets(
-            at: graph.bankedResets.map { x($0.time, in: plot) }, widths: resets.map { width(of: $0) },
-            in: plot.minX...plot.maxX, gap: Self.labelGap
+        let circles = drawUsedResets(in: context, plot: plot)
+        let labels = graph.bankedResets.compactMap { reset in
+            reset.label.map { (x: x(reset.time, in: plot), text: context.resolve(label($0, style: Self.color(of: reset)))) }
+        }
+        let labelSpaces = PaceHistoryLabels.resets(
+            at: labels.map(\.x), widths: labels.map { width(of: $0.text) },
+            in: plot.minX...plot.maxX, after: circles.last?.upperBound, gap: Self.labelGap
         )
-        for (label, space) in zip(resets, resetSpaces) {
-            draw(label, in: space, context: context, plot: plot)
+        for (label, space) in zip(labels, labelSpaces) {
+            draw(label.text, in: space, context: context, plot: plot)
         }
 
         let quota = context.resolve(label("2 quotas"))
@@ -148,9 +153,32 @@ private struct PaceHistoryChart: View {
             let nextStart = graph.windowStarts.first { $0 > start }
             let space = PaceHistoryLabels.quota(
                 after: x(start, in: plot), before: nextStart.map { x($0, in: plot) } ?? plot.maxX,
-                width: width(of: quota), avoiding: resetSpaces.compactMap { $0 }, gap: Self.labelGap
+                width: width(of: quota), avoiding: circles + labelSpaces.compactMap { $0 }, gap: Self.labelGap
             )
             draw(quota, in: space, context: context, plot: plot)
+        }
+    }
+
+    /// Circles that touch are hard to tell apart, so they get their count on top.
+    private func drawUsedResets(in context: GraphicsContext, plot: CGRect) -> [ClosedRange<CGFloat>] {
+        let radius = Self.usedResetRadius
+        let outerRadius = radius + Self.usedResetLineWidth / 2
+        let centers = graph.bankedResets.filter { $0.use == .used }.map { x($0.time, in: plot) }
+        return PaceHistoryLabels.touching(centers, width: 2 * outerRadius).compactMap { group in
+            guard let first = group.first, let last = group.last else { return nil }
+            for center in group {
+                let circle = CGRect(
+                    x: center - radius, y: plot.minY - 2 * radius, width: 2 * radius, height: 2 * radius
+                )
+                context.stroke(Path(ellipseIn: circle), with: .color(.orange), lineWidth: Self.usedResetLineWidth)
+            }
+            if group.count > 1 {
+                context.draw(
+                    label("\(group.count)", style: .orange),
+                    at: .init(x: (first + last) / 2, y: plot.minY - radius - outerRadius), anchor: .bottom
+                )
+            }
+            return (first - outerRadius)...(last + outerRadius)
         }
     }
 

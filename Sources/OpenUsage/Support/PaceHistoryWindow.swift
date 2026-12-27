@@ -44,6 +44,8 @@ struct PaceHistoryWindow {
 struct PaceHistoryWindows {
     /// Codex and the imported log report a window that did not start as one that started minutes ago.
     private static let idleWindowAge: TimeInterval = 30 * 60
+    /// A month can be shorter than its period, so its window can start before the last one ends.
+    private static let largestOverlap = 0.1
 
     let readings: [UsageHistoryRecord.Point]
     /// When a banked reset that clears this limit was used.
@@ -69,23 +71,34 @@ struct PaceHistoryWindows {
         usedCredits = uses.filter { ProviderAccountID.family(of: $0.cardID) == "codex" }.map(\.at)
     }
 
-    /// The last window before `current`, or none when it's too long ago to share a graph with it.
-    func windows(before current: PacePlanner.Window) -> [PaceHistoryWindow] {
-        let earliest = current.start.addingTimeInterval(-2 * current.period)
-        let latest = current.start.addingTimeInterval(-PacePlanner.windowTolerance)
-        guard let last = readings.last(where: { reading in
-            guard let window = reading.window, !window.isSame(as: current) else { return false }
-            let start = window.start
-            guard start >= earliest, start < latest else { return false }
-            return reading.used > 0 || reading.at.timeIntervalSince(start) >= Self.idleWindowAge
-        }), let window = last.window else { return [] }
+    /// The windows before `current` that reach past `earliest`, oldest first.
+    func windows(before current: PacePlanner.Window, since earliest: Date) -> [PaceHistoryWindow] {
+        let latestStart = current.start.addingTimeInterval(-PacePlanner.windowTolerance)
+        let past = readings.filter { reading in
+            guard let window = reading.window, !window.isSame(as: current),
+                  window.resetsAt > earliest, window.start < latestStart else { return false }
+            return reading.used > 0 || reading.at.timeIntervalSince(window.start) >= Self.idleWindowAge
+        }
+        let lastReadings = past.reduce(into: [UsageHistoryRecord.Point]()) { kept, reading in
+            guard let window = reading.window else { return }
+            kept.removeAll { Self.isReplaced($0, by: window) }
+            kept.append(reading)
+        }
+        return lastReadings.compactMap { last in last.window.map { pastWindow($0, last: last) } }
+    }
 
-        let nextReading = readings.first { $0.at > last.at }
-        let endedEarly = nextReading.map {
-            $0.at < window.resetsAt.addingTimeInterval(-PacePlanner.windowTolerance)
-        } ?? false
-        let end: [PacePlanner.LinePoint] = endedEarly ? [] : [.init(time: window.resetsAt, value: 100)]
-        return [.init(window: window, corners: corners(of: window, before: window.resetsAt) + end)]
+    private func pastWindow(_ window: PacePlanner.Window, last: UsageHistoryRecord.Point) -> PaceHistoryWindow {
+        let earlyEnd = readings.first { $0.at > last.at }.map(\.at).flatMap {
+            $0 < window.resetsAt.addingTimeInterval(-PacePlanner.windowTolerance) ? $0 : nil
+        }
+        let end: [PacePlanner.LinePoint] = earlyEnd == nil ? [.init(time: window.resetsAt, value: 100)] : []
+        return .init(window: window, corners: corners(of: window, before: earlyEnd ?? window.resetsAt) + end)
+    }
+
+    /// A rolling limit moves its reset time while in use. Its windows overlap, and only the last one counts.
+    private static func isReplaced(_ reading: UsageHistoryRecord.Point, by window: PacePlanner.Window) -> Bool {
+        reading.window?.isSame(as: window) == true
+            || reading.at.timeIntervalSince(window.start) > window.period * largestOverlap
     }
 
     func corners(of window: PacePlanner.Window, before end: Date) -> [PacePlanner.LinePoint] {
