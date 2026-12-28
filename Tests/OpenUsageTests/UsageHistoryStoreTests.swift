@@ -325,6 +325,16 @@ final class UsageHistoryStoreTests: XCTestCase {
         XCTAssertEqual(uses(store).map(\.resources), [["weekly"]])
     }
 
+    func testACodexResetTheMeterShowsLateIsAResetUsedElsewhere() async {
+        let store = await makeStore()
+        let usedAt = clock.now
+        advance(minutes: 4)
+        record(store, card: "codex", weekly: 72)
+        advance(minutes: 5)
+        record(store, card: "codex", weekly: 1, resetsAt: usedAt.addingTimeInterval(Self.week))
+        XCTAssertEqual(uses(store).map(\.resources), [["weekly"]])
+    }
+
     func testTheNextCodexWindowIsNotAReset() async {
         for startsAfterEnd in [-1.0, 0, 60] {
             let store = await makeStore()

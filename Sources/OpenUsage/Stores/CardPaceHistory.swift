@@ -2,7 +2,7 @@ import Foundation
 
 /// One Claude or Codex card's usage history, read as input for the pace planner.
 struct CardPaceHistory {
-    /// The meters can lag this long behind a claim.
+    /// The meters can lag this long behind a used reset.
     static let meterLag: TimeInterval = 10 * 60
     /// A weekly reset leaves weekly usage near zero. More than this after a reset of unknown type means
     /// it cleared only Fable.

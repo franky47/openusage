@@ -242,8 +242,10 @@ extension UsageHistoryRecord.Point {
             return sameWindow && at < lastReset && last.used - used >= minimumDrop
         case "codex":
             // An unused Codex window moves forward on every refresh, so only a used one can restart.
-            // A window older than the last point belongs to another account.
-            return !sameWindow && last.used > 0 && windowStart >= last.at
+            // The meter can show the old window for a few minutes after the reset.
+            // A window that is older than that belongs to another account.
+            return !sameWindow && last.used > 0
+                && windowStart >= last.at.addingTimeInterval(-CardPaceHistory.meterLag)
                 && windowStart < lastReset.addingTimeInterval(-60)
         default:
             return false
